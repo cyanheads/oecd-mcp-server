@@ -13,6 +13,7 @@ import { initStructureService } from '@/services/oecd-structure/oecd-structure-s
 import {
   declaredRecovery as declaredRecoveryOf,
   resourceWireError,
+  resourceWireRead,
 } from '../helpers/error-contract.js';
 import { cacheableJson, noResultsFound } from '../helpers/oecd-response.js';
 import {
@@ -134,6 +135,50 @@ describe('oecdDataflowResource', () => {
     expect(result.dimensions).toHaveLength(2);
   });
 
+  it('trims surrounding spaces on agency_id and decoded flow_id over resources/read', async () => {
+    const percentEncoded = await resourceWireRead<{ flow_ref: string; dimensions: unknown[] }>(
+      oecdDataflowResource,
+      'oecd://dataflow/%20OECD.SDD.NAD%20/%20DSD_NAAG%40DF_NAAG_I%20',
+    );
+    expect(percentEncoded.flow_ref).toBe('OECD.SDD.NAD,DSD_NAAG@DF_NAAG_I');
+    expect(percentEncoded.dimensions).toHaveLength(2);
+
+    const literalSpaces = await resourceWireRead<{ flow_ref: string; dimensions: unknown[] }>(
+      oecdDataflowResource,
+      'oecd://dataflow/ OECD.SDD.NAD / DSD_NAAG%40DF_NAAG_I',
+    );
+    expect(literalSpaces.flow_ref).toBe('OECD.SDD.NAD,DSD_NAAG@DF_NAAG_I');
+    expect(literalSpaces.dimensions).toHaveLength(2);
+  });
+
+  it('throws ctx.fail(invalid_flow_ref) for an agency_id carrying a malformed percent-escape', async () => {
+    const params = resourceParams.parse({
+      agency_id: 'OECD%ZZNAD',
+      flow_id: 'DSD_NAAG%40DF_NAAG_I',
+    });
+    const error = await readError(params);
+    expect(error).toMatchObject({
+      code: JsonRpcErrorCode.ValidationError,
+      data: {
+        reason: 'invalid_flow_ref',
+        recovery: { hint: declaredRecovery('invalid_flow_ref') },
+      },
+    });
+    expect(error.message).toContain('malformed percent-escape');
+  });
+
+  it('rejects a percent-encoded comma in agency_id as invalid_flow_ref', async () => {
+    await expect(
+      readError({ agency_id: 'OECD.SDD.NAD%2CEXTRA', flow_id: 'DSD_NAAG%40DF_NAAG_I' }),
+    ).resolves.toMatchObject({
+      code: JsonRpcErrorCode.ValidationError,
+      data: {
+        reason: 'invalid_flow_ref',
+        recovery: { hint: declaredRecovery('invalid_flow_ref') },
+      },
+    });
+  });
+
   it('serves a bare df_id, which OECD publishes for datastructure-less dataflows', async () => {
     const ctx = createMockContext({ errors: oecdDataflowResource.errors });
     const params = resourceParams.parse({
@@ -227,8 +272,9 @@ describe('oecdDataflowResource', () => {
     // The one place the resource's contract must diverge from
     // oecd_get_dataset_info's: the tool takes one flow_ref string, this takes it
     // split in two, so the hint has to name the split and the %40 encoding.
-    expect(declaredRecovery('invalid_flow_ref')).toContain('%40');
-    expect(declaredRecovery('invalid_flow_ref')).toContain('oecd_search_datasets');
+    expect(declaredRecovery('invalid_flow_ref')).toBe(
+      'Take a flow_ref from oecd_search_datasets (search by the dataflow ID if you only lack the agency) and split it on its comma — the part before is the agency_id segment, the part after is the flow_id segment with @ percent-encoded as %40, e.g. oecd://dataflow/OECD.SDD.NAD/DSD_NAAG%40DF_NAAG_I.',
+    );
   });
 
   it('throws ctx.fail(dataflow_not_found) when DSD response is empty', async () => {
@@ -486,6 +532,100 @@ describe('oecdDataflowResource dimension names', () => {
     expect(result).toMatchObject({ flow_ref: 'OECD.SDD.NAD,DSD_NAMAIN1@DF_QNA' });
     expect(result).not.toHaveProperty('non_production');
     expect(JSON.stringify(z.toJSONSchema(resourceOutput))).not.toContain('non_production');
+  });
+
+  it('returns default_selection, data_last_updated, and optional notice on failed date reads', async () => {
+    const versionedResponse = {
+      data: {
+        dataflows: [
+          {
+            agencyID: 'OECD.SDD.NAD',
+            id: 'DSD_NAMAIN1@DF_QNA',
+            version: '1.1',
+            annotations: [{ type: 'DEFAULT', title: 'ADJUSTMENT=Y,TIME_PERIOD_START=2020' }],
+          },
+        ],
+        dataStructures: NAMELESS_DSD_RESPONSE.data.dataStructures,
+      },
+    };
+    const constraintUrl = `${FAKE_BASE}/contentconstraint/OECD.SDD.NAD/CR_A_DSD_NAMAIN1%40DF_QNA/1.1?detail=allstubs`;
+
+    routeReference(versionedResponse);
+    http.route({
+      match: constraintUrl,
+      respond: () =>
+        Response.json({
+          data: { contentConstraints: [{ validFrom: '2026-12-24T02:05:44Z' }] },
+        }),
+    });
+
+    const ctx = createMockContext({ errors: oecdDataflowResource.errors });
+    const ok = resourceOutput.parse(await oecdDataflowResource.handler(params, ctx));
+    expect(ok).toMatchObject({
+      version: '1.1',
+      data_last_updated: '2026-12-24T02:05:44Z',
+      default_selection: { key: 'Y', start_period: '2020' },
+    });
+    expect(ok).not.toHaveProperty('notice');
+
+    // 404 on contentconstraint omits data_last_updated with no notice.
+    initStructureService();
+    http.reset();
+    routeReference(versionedResponse);
+    http.route({ match: constraintUrl, respond: noResultsFound });
+    const absent = resourceOutput.parse(await oecdDataflowResource.handler(params, ctx));
+    expect(absent).not.toHaveProperty('data_last_updated');
+    expect(absent).not.toHaveProperty('notice');
+
+    // Non-404 error keeps structure intact and emits notice.
+    initStructureService();
+    http.reset();
+    routeReference(versionedResponse);
+    http.route({ match: constraintUrl, respond: () => new Response('Busy', { status: 503 }) });
+    const failed = resourceOutput.parse(await oecdDataflowResource.handler(params, ctx));
+    expect(failed).toMatchObject({
+      version: '1.1',
+      default_selection: { key: 'Y', start_period: '2020' },
+      notice: 'The data last-updated date could not be read. Read again to check it.',
+    });
+    expect(failed).not.toHaveProperty('data_last_updated');
+  });
+
+  it('uses canonicalFlowRef for contentconstraint lookup on lowercase URI segments', async () => {
+    const lowerUrl = `${FAKE_BASE}/dataflow/oecd.sdd.nad/dsd_namain1@df_qna?references=datastructure`;
+    const canonicalConstraintUrl = `${FAKE_BASE}/contentconstraint/OECD.SDD.NAD/CR_A_DSD_NAMAIN1%40DF_QNA/1.1?detail=allstubs`;
+    http.route(
+      {
+        match: lowerUrl,
+        respond: () =>
+          Response.json({
+            data: {
+              dataflows: [{ agencyID: 'OECD.SDD.NAD', id: 'DSD_NAMAIN1@DF_QNA', version: '1.1' }],
+              dataStructures: NAMELESS_DSD_RESPONSE.data.dataStructures,
+            },
+          }),
+      },
+      {
+        match: `${FAKE_BASE}/conceptscheme/OECD.SDD.NAD/CS_NA/1.0`,
+        respond: () => Response.json({ data: { conceptSchemes: [] } }),
+      },
+      {
+        match: canonicalConstraintUrl,
+        respond: () =>
+          Response.json({
+            data: { contentConstraints: [{ validFrom: '2026-12-24T02:05:44Z' }] },
+          }),
+      },
+    );
+
+    const ctx = createMockContext({ errors: oecdDataflowResource.errors });
+    const lowerParams = resourceParams.parse({
+      agency_id: 'oecd.sdd.nad',
+      flow_id: 'dsd_namain1%40df_qna',
+    });
+    const result = resourceOutput.parse(await oecdDataflowResource.handler(lowerParams, ctx));
+    expect(result.data_last_updated).toBe('2026-12-24T02:05:44Z');
+    expect(http.calls.map((c) => c.request.url)).toContain(canonicalConstraintUrl);
   });
 });
 

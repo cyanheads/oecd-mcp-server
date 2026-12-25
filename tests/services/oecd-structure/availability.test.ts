@@ -451,6 +451,27 @@ describe('validatePeriodBounds', () => {
       endPeriod,
     });
   });
+
+  it('trims surrounding whitespace on bounds and treats whitespace-only as unset', () => {
+    expect(validatePeriodBounds(' 2026-10 ', ' 2026-11 ')).toEqual({
+      ok: true,
+      startPeriod: '2026-10',
+      endPeriod: '2026-11',
+    });
+    expect(validatePeriodBounds('   ', '\t')).toEqual({
+      ok: true,
+      startPeriod: undefined,
+      endPeriod: undefined,
+    });
+    expect(validatePeriodBounds(' 2024-02-31 ', undefined)).toEqual({
+      ok: false,
+      message: 'start_period "2024-02-31" is not a valid calendar date',
+    });
+    expect(validatePeriodBounds(' 2024-05 ', ' 2024-04 ')).toEqual({
+      ok: false,
+      message: 'start_period "2024-05" is after end_period "2024-04"',
+    });
+  });
 });
 
 // ── diagnoseKey and describeFindings ──────────────────────────────────────────
@@ -798,6 +819,73 @@ describe('readAvailability', () => {
     expect(http.requests.map((r) => r.url)).toEqual([
       `${QNA_AVAILABILITY}/all/all/all?mode=available`,
     ]);
+  });
+
+  it.each([
+    [403, 'Semantic Error - Invalid Date Format `2024Q1`'],
+    [403, 'Semantic Error - Invalid Date Format `2024-13`'],
+    [403, 'Semantic Error - Invalid Date Format `2024-1`'],
+    [403, 'Semantic Error - Invalid Date Format `abc`'],
+    [400, 'Semantic Error - Invalid Date Format `2024Q1`'],
+    [422, 'Semantic Error - Invalid Date Format `2024Q1`'],
+  ])(
+    'classifies HTTP %i date rejection (%s) as invalid_period instead of degrading',
+    async (status, detail) => {
+      const http = serve(() => ({ body: detail, kind: 'answer', status }));
+
+      const outcome = await readAvailability(new UpstreamBudget(), QNA_DSD, undefined, undefined, {
+        startPeriod: '2024Q1',
+        endPeriod: undefined,
+      });
+
+      expect(outcome).toEqual({ kind: 'invalid_period', detail });
+      expect(http.requests).toHaveLength(1);
+    },
+  );
+
+  it('checks edition mismatch case-insensitively when flowRef is lowercase', async () => {
+    serve(() => cacheable(G1));
+
+    const outcome = await readAvailability(
+      new UpstreamBudget(),
+      {
+        dataRoot: ROOT,
+        flowRef: QNA_FLOW_REF.toLowerCase(),
+        version: '1.0',
+      },
+      undefined,
+    );
+
+    expect(outcome).toEqual({
+      kind: 'failed',
+      failure: 'OECD returned availability for edition 1.1 instead of 1.0',
+    });
+  });
+
+  it('uses canonicalFlowRef when present so lowercase flow_ref shares cache with canonical calls', async () => {
+    const http = serve(() => cacheable(G1));
+
+    const first = await readAvailability(
+      new UpstreamBudget(),
+      {
+        canonicalFlowRef: QNA_FLOW_REF,
+        dataRoot: ROOT,
+        flowRef: QNA_FLOW_REF.toLowerCase(),
+        version: '1.1',
+      },
+      undefined,
+    );
+    const second = await readAvailability(
+      new UpstreamBudget(),
+      { dataRoot: ROOT, flowRef: QNA_FLOW_REF, version: '1.1' },
+      undefined,
+    );
+
+    expect(http.requests.map((r) => r.url)).toEqual([
+      `${QNA_AVAILABILITY}/all/all/all?mode=available`,
+    ]);
+    expect(first).toEqual({ availability: parseAvailability(G1), kind: 'read' });
+    expect(second).toEqual(first);
   });
 
   it.each([

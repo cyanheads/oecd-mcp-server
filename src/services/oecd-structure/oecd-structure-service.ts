@@ -30,10 +30,21 @@ import type {
   OecdCode,
   OecdDataflow,
   OecdDataStructure,
+  OecdDefaultSelection,
   OecdDimension,
   OecdExternalResource,
   OecdTimeDimension,
 } from './types.js';
+
+/** Outcome of reading a dataflow's published editions catalog. */
+export type DataflowVersionsOutcome =
+  { readonly kind: 'read'; readonly versions: string[] } | { readonly kind: 'failed' };
+
+/** Outcome of reading a dataflow edition's last-updated timestamp from its content constraint. */
+export type DataLastUpdatedOutcome =
+  | { readonly kind: 'read'; readonly lastUpdated: string }
+  | { readonly kind: 'absent' }
+  | { readonly kind: 'failed' };
 
 const STRUCTURE_ACCEPT = 'application/vnd.sdmx.structure+json;version=1.0';
 
@@ -69,8 +80,8 @@ export function parseFlowRef(flowRef: string): {
   // Expected: OECD.SDD.NAD,DSD_NAAG@DF_NAAG_I or OECD.TAD.ARP,DF_AEI2024_DASHBOARD
   const commaIdx = flowRef.indexOf(',');
   if (commaIdx < 0) return null;
-  const agencyId = flowRef.slice(0, commaIdx);
-  const rest = flowRef.slice(commaIdx + 1); // DSD_NAAG@DF_NAAG_I or DF_AEI2024_DASHBOARD
+  const agencyId = flowRef.slice(0, commaIdx).trim();
+  const rest = flowRef.slice(commaIdx + 1).trim(); // DSD_NAAG@DF_NAAG_I or DF_AEI2024_DASHBOARD
   const atIdx = rest.indexOf('@');
   const dsdId = atIdx < 0 ? undefined : rest.slice(0, atIdx);
   const dfId = atIdx < 0 ? rest : rest.slice(atIdx + 1);
@@ -80,6 +91,11 @@ export function parseFlowRef(flowRef: string): {
   if (!SDMX_ID_SAFE.test(agencyId) || !SDMX_ID_SAFE.test(dfId)) return null;
   if (dsdId !== undefined && !SDMX_ID_SAFE.test(dsdId)) return null;
   return { agencyId, ...(dsdId ? { dsdId } : {}), dfId };
+}
+
+/** Rebuild a trimmed flow reference from parsed parts, preserving original casing. */
+export function formatFlowRef(parts: { agencyId: string; dfId: string; dsdId?: string }): string {
+  return `${parts.agencyId},${dataflowIdOf(parts)}`;
 }
 
 /**
@@ -417,29 +433,82 @@ export class OecdStructureService {
     budget: UpstreamBudget,
     flowRef: string,
     root: string = this.baseUrl,
-  ): Promise<string[] | undefined> {
+  ): Promise<DataflowVersionsOutcome> {
     const parts = parseFlowRef(flowRef);
     if (!parts) throw new Error(`Invalid flow_ref format: ${flowRef}`);
     const flowId = dataflowIdOf(parts);
+    const expectedAgency = parts.agencyId.toLowerCase();
+    const expectedFlowId = flowId.toLowerCase();
     try {
-      return await this.readStructure(budget, {
+      const versions = await this.readStructure(budget, {
         attempts: 'once',
         decode: (payload) => {
           const data = sdmxRecord(sdmxRecord(payload, 'response').data, 'data');
-          const versions = new Set<string>();
+          const found = new Set<string>();
           for (const entry of sdmxRecords(data.dataflows, 'dataflows')) {
-            if (entry.agencyID !== parts.agencyId || entry.id !== flowId) continue;
+            if (
+              typeof entry.agencyID !== 'string' ||
+              typeof entry.id !== 'string' ||
+              entry.agencyID.toLowerCase() !== expectedAgency ||
+              entry.id.toLowerCase() !== expectedFlowId
+            ) {
+              continue;
+            }
             const edition = sdmxVersion(entry.version);
-            if (edition !== undefined) versions.add(edition);
+            if (edition !== undefined) found.add(edition);
           }
-          return versions.size > 0 ? [...versions] : undefined;
+          return [...found];
         },
-        failureMessage: `Failed to fetch OECD dataflow editions for ${flowRef}`,
+        failureMessage: `Failed to fetch OECD dataflow editions for ${formatFlowRef(parts)}`,
         url: `${root}/dataflow/${parts.agencyId}/${flowId}/all`,
+      });
+      return { kind: 'read', versions };
+    } catch (err) {
+      if (budget.signal?.aborted || !(err instanceof McpError)) throw err;
+      if (err.code === JsonRpcErrorCode.RequestCancelled) throw err;
+      return { kind: 'failed' };
+    }
+  }
+
+  /**
+   * Read the last-updated timestamp (`validFrom`) for a dataflow edition from
+   * its actual content constraint stub, within the existing budget.
+   */
+  async fetchDataLastUpdated(
+    budget: UpstreamBudget,
+    flowRef: string,
+    version: string,
+    root: string = this.baseUrl,
+  ): Promise<DataLastUpdatedOutcome> {
+    const parts = parseFlowRef(flowRef);
+    if (!parts) throw new Error(`Invalid flow_ref format: ${flowRef}`);
+    if (sdmxVersion(version) === undefined) {
+      throw new Error(`Invalid dataflow version: ${version}`);
+    }
+    const encodedFlowId = dataflowIdOf(parts).replaceAll('@', '%40');
+    try {
+      return await this.readStructure(budget, {
+        attempts: 'once',
+        decode: (payload): DataLastUpdatedOutcome => {
+          const data = sdmxRecord(sdmxRecord(payload, 'response').data, 'data');
+          const constraints =
+            data.contentConstraints === undefined
+              ? []
+              : sdmxRecords(data.contentConstraints, 'contentConstraints');
+          const validFrom = constraints[0]?.validFrom;
+          if (typeof validFrom === 'string' && validFrom.trim().length > 0) {
+            return { kind: 'read', lastUpdated: validFrom };
+          }
+          return { kind: 'absent' };
+        },
+        failureMessage: `Failed to fetch OECD content constraint for ${formatFlowRef(parts)} edition ${version}`,
+        url: `${root}/contentconstraint/${parts.agencyId}/CR_A_${encodedFlowId}/${version}?detail=allstubs`,
       });
     } catch (err) {
       if (budget.signal?.aborted || !(err instanceof McpError)) throw err;
-      return;
+      if (err.code === JsonRpcErrorCode.RequestCancelled) throw err;
+      if (isDataflowNotFound(err)) return { kind: 'absent' };
+      return { kind: 'failed' };
     }
   }
 
@@ -487,6 +556,7 @@ export class OecdStructureService {
     if (!parts) {
       throw new Error(`Invalid flow_ref format: ${flowRef}`);
     }
+    const normalizedFlowRef = formatFlowRef(parts);
 
     if (version !== undefined && sdmxVersion(version) === undefined) {
       throw new Error(`Invalid dataflow version: ${version}`);
@@ -495,7 +565,7 @@ export class OecdStructureService {
     const reference = await this.readDataStructure(
       budget,
       configured.reference,
-      flowRef,
+      normalizedFlowRef,
       version,
     ).catch(async (err: unknown) => {
       if (version === undefined) throw err;
@@ -503,11 +573,13 @@ export class OecdStructureService {
       // Older editions may be absent from the public catalog entirely. Its
       // latest entry can establish a root, but cannot answer this edition.
       const latest = structureRoutes(this.baseUrl, parts);
-      const current = await this.readDataStructure(budget, latest.reference, flowRef).catch(
-        swallowNotFound,
-      );
+      const current = await this.readDataStructure(
+        budget,
+        latest.reference,
+        normalizedFlowRef,
+      ).catch(swallowNotFound);
       if (current?.kind === 'delegated') return current;
-      throw await this.missingEdition(budget, flowRef, version, this.baseUrl);
+      throw await this.missingEdition(budget, normalizedFlowRef, version, this.baseUrl);
     });
 
     /**
@@ -525,9 +597,11 @@ export class OecdStructureService {
     }
 
     if (!parsed && configured.direct) {
-      const direct = await this.readDataStructure(budget, configured.direct, flowRef).catch(
-        swallowNotFound,
-      );
+      const direct = await this.readDataStructure(
+        budget,
+        configured.direct,
+        normalizedFlowRef,
+      ).catch(swallowNotFound);
       if (direct?.kind === 'structure') parsed = direct.parsed;
     }
 
@@ -535,15 +609,17 @@ export class OecdStructureService {
       // No delegation to follow means the ref genuinely resolves nowhere.
       if (reference.kind !== 'delegated') {
         if (version !== undefined) {
-          throw await this.missingEdition(budget, flowRef, version, this.baseUrl);
+          throw await this.missingEdition(budget, normalizedFlowRef, version, this.baseUrl);
         }
-        throw notFound(`DataStructure not found for ${flowRef}`, { flowRef });
+        throw notFound(`DataStructure not found for ${normalizedFlowRef}`, {
+          flowRef: normalizedFlowRef,
+        });
       }
       parsed = await this.loadDelegatedDataStructure(
         budget,
         reference.root,
         parts,
-        flowRef,
+        normalizedFlowRef,
         version,
       );
       serviceRoot = reference.root;
@@ -565,14 +641,29 @@ export class OecdStructureService {
       );
     }
     const edition = resolvedVersion ?? version;
+    const canonicalFlowRef =
+      meta?.canonicalFlowRef !== undefined &&
+      meta.canonicalFlowRef.toLowerCase() === normalizedFlowRef.toLowerCase()
+        ? meta.canonicalFlowRef
+        : undefined;
+    const defaultSelection =
+      meta?.defaultAnnotation === undefined
+        ? undefined
+        : parseDefaultSelection(
+            meta.defaultAnnotation,
+            parsed.structure.dimensions,
+            parsed.attributeIds,
+          );
 
     return {
       conceptRefs: parsed.conceptRefs,
       structure: {
         ...parsed.structure,
         agencyId: parts.agencyId,
+        ...(canonicalFlowRef !== undefined ? { canonicalFlowRef } : {}),
         dataRoot: reference.kind === 'delegated' ? reference.root : serviceRoot,
-        flowRef,
+        ...(defaultSelection !== undefined ? { defaultSelection } : {}),
+        flowRef: normalizedFlowRef,
         serviceRoot,
         ...(meta?.name !== undefined ? { name: meta.name } : {}),
         ...(meta?.description !== undefined ? { description: meta.description } : {}),
@@ -649,8 +740,11 @@ export class OecdStructureService {
     version: string,
     root: string,
   ): Promise<McpError> {
-    const known = await this.fetchDataflowVersions(budget, flowRef, root);
-    const alternatives = known?.length ? ` Published editions: ${known.join(', ')}.` : '';
+    const outcome = await this.fetchDataflowVersions(budget, flowRef, root);
+    const alternatives =
+      outcome.kind === 'read' && outcome.versions.length > 0
+        ? ` Published editions: ${outcome.versions.join(', ')}.`
+        : '';
     return notFound(
       `OECD did not return a datastructure for ${flowRef} edition ${version}.${alternatives}`,
     );
@@ -1046,10 +1140,116 @@ function parseDataflows(data: unknown): OecdDataflow[] {
 
 /** Dataflow-level metadata carried by `data.dataflows[0]`. */
 interface DataflowMeta {
+  canonicalFlowRef?: string | undefined;
+  defaultAnnotation?: string | undefined;
   description?: string | undefined;
   name?: string | undefined;
   resources?: OecdExternalResource[] | undefined;
   version?: string;
+}
+
+const DEFAULT_CODE_LIST = /^[A-Za-z0-9_-]+(?:\+[A-Za-z0-9_-]+)*$/;
+const POSITIVE_INT = /^[1-9]\d*$/;
+
+/** Parse `DEFAULT` annotation raw title text, if published. */
+function parseDefaultAnnotation(annotations: unknown): string | undefined {
+  if (!Array.isArray(annotations)) return;
+  for (const entry of annotations) {
+    if (!entry || typeof entry !== 'object') continue;
+    const record = entry as Record<string, unknown>;
+    if (record.type !== 'DEFAULT') continue;
+    return typeof record.title === 'string' ? record.title : undefined;
+  }
+  return;
+}
+
+/**
+ * Parse OECD's `DEFAULT` Data Explorer annotation into a ready-to-use selection.
+ *
+ * Returns undefined on any malformed entry, unknown name, duplicate dimension
+ * or keyword, or if nothing remains after skipping structure attributes.
+ */
+function parseDefaultSelection(
+  raw: string,
+  dimensions: readonly OecdDimension[],
+  attributeIds: readonly string[],
+): OecdDefaultSelection | undefined {
+  if (!raw.trim()) return;
+
+  const dimIndex = new Map(dimensions.map((dimension, index) => [dimension.id, index]));
+  const attrSet = new Set(attributeIds);
+  const seen = new Set<string>();
+  const segments = dimensions.map(() => '');
+  let pinnedDimensions = 0;
+  let startPeriod: string | undefined;
+  let endPeriod: string | undefined;
+  let lastNObservations: number | undefined;
+  let lastNPeriods: number | undefined;
+
+  for (const rawEntry of raw.split(',')) {
+    const entry = rawEntry.trim();
+    const eqIdx = entry.indexOf('=');
+    if (eqIdx < 0 || entry.indexOf('=', eqIdx + 1) >= 0) return;
+    const name = entry.slice(0, eqIdx).trim();
+    const value = entry.slice(eqIdx + 1).trim();
+    if (!name || !value) return;
+
+    if (name === 'TIME_PERIOD_START') {
+      if (seen.has(name)) return;
+      seen.add(name);
+      startPeriod = value;
+      continue;
+    }
+    if (name === 'TIME_PERIOD_END') {
+      if (seen.has(name)) return;
+      seen.add(name);
+      endPeriod = value;
+      continue;
+    }
+    if (name === 'LASTNOBSERVATIONS' || name === 'LASTNPERIODS') {
+      if (seen.has(name) || !POSITIVE_INT.test(value)) return;
+      const count = Number(value);
+      if (!Number.isSafeInteger(count)) return;
+      seen.add(name);
+      if (name === 'LASTNOBSERVATIONS') lastNObservations = count;
+      else lastNPeriods = count;
+      continue;
+    }
+
+    const pos = dimIndex.get(name);
+    if (pos !== undefined) {
+      if (seen.has(name) || !DEFAULT_CODE_LIST.test(value)) return;
+      seen.add(name);
+      segments[pos] = value;
+      pinnedDimensions += 1;
+      continue;
+    }
+
+    if (attrSet.has(name)) continue;
+
+    return;
+  }
+
+  // OECD applies lastNObservations before endPeriod, so omit it when endPeriod is set.
+  const effectiveLastNObs = endPeriod === undefined ? lastNObservations : undefined;
+  const key = pinnedDimensions > 0 ? segments.join('.') : undefined;
+  if (
+    key === undefined &&
+    startPeriod === undefined &&
+    endPeriod === undefined &&
+    effectiveLastNObs === undefined &&
+    lastNPeriods === undefined
+  ) {
+    return;
+  }
+
+  return {
+    ...(key !== undefined ? { key } : {}),
+    ...(startPeriod !== undefined ? { startPeriod } : {}),
+    ...(endPeriod !== undefined ? { endPeriod } : {}),
+    ...(effectiveLastNObs !== undefined ? { lastNObservations: effectiveLastNObs } : {}),
+    ...(lastNPeriods !== undefined ? { lastNPeriods } : {}),
+  };
 }
 
 /** Parse `EXT_RESOURCE` annotations (`label|url` or `label|url|icon_url`, `http:`/`https:` only). */
@@ -1072,7 +1272,7 @@ function parseExternalResources(annotations: unknown): OecdExternalResource[] | 
   return resources.length > 0 ? resources : undefined;
 }
 
-/** Extract `name`, full Markdown `description`, and `EXT_RESOURCE` links from `data.dataflows[0]`. */
+/** Extract `name`, full Markdown `description`, `EXT_RESOURCE` links, `DEFAULT`, and canonical ref from `data.dataflows[0]`. */
 function parseDataflowMeta(record: Record<string, unknown>): DataflowMeta | undefined {
   const name = nonEmptyLocalizedString(record.name, record.names);
 
@@ -1080,9 +1280,21 @@ function parseDataflowMeta(record: Record<string, unknown>): DataflowMeta | unde
   const description = (rawDesc ? htmlToMarkdown(rawDesc) : '') || undefined;
 
   const resources = parseExternalResources(record.annotations);
+  const defaultAnnotation = parseDefaultAnnotation(record.annotations);
   const version = sdmxVersion(record.version);
 
+  let canonicalFlowRef: string | undefined;
+  if (typeof record.agencyID === 'string' && typeof record.id === 'string') {
+    const candidate = `${record.agencyID},${record.id}`;
+    const parsed = parseFlowRef(candidate);
+    if (parsed && formatFlowRef(parsed) === candidate) {
+      canonicalFlowRef = candidate;
+    }
+  }
+
   if (
+    canonicalFlowRef === undefined &&
+    defaultAnnotation === undefined &&
     name === undefined &&
     description === undefined &&
     resources === undefined &&
@@ -1090,6 +1302,8 @@ function parseDataflowMeta(record: Record<string, unknown>): DataflowMeta | unde
   )
     return;
   return {
+    ...(canonicalFlowRef !== undefined ? { canonicalFlowRef } : {}),
+    ...(defaultAnnotation !== undefined ? { defaultAnnotation } : {}),
     ...(name !== undefined ? { name } : {}),
     ...(description !== undefined ? { description } : {}),
     ...(resources !== undefined ? { resources } : {}),
@@ -1102,6 +1316,7 @@ function parseDataflowMeta(record: Record<string, unknown>): DataflowMeta | unde
  * which the response itself does not carry.
  */
 interface ParsedDataStructure {
+  attributeIds: readonly string[];
   conceptRefs: ConceptRef[];
   meta?: DataflowMeta | undefined;
   /**
@@ -1112,8 +1327,10 @@ interface ParsedDataStructure {
   structure: Omit<
     OecdDataStructure,
     | 'agencyId'
+    | 'canonicalFlowRef'
     | 'conceptLookupFailedFor'
     | 'dataRoot'
+    | 'defaultSelection'
     | 'description'
     | 'flowRef'
     | 'name'
@@ -1255,7 +1472,29 @@ function parseDataStructure(
     };
   }
 
+  const attributeIds: string[] = [];
+  const attrList = components.attributeList;
+  if (
+    attrList &&
+    typeof attrList === 'object' &&
+    'attributes' in attrList &&
+    Array.isArray(attrList.attributes)
+  ) {
+    for (const attr of attrList.attributes) {
+      if (
+        attr &&
+        typeof attr === 'object' &&
+        'id' in attr &&
+        typeof attr.id === 'string' &&
+        attr.id.length > 0
+      ) {
+        attributeIds.push(attr.id);
+      }
+    }
+  }
+
   return {
+    attributeIds,
     conceptRefs,
     ...(meta ? { meta } : {}),
     structure: {

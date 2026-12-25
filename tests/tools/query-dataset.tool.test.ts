@@ -2904,3 +2904,408 @@ describe('oecdQueryDataset #55 last_n_observations', () => {
     expect(textOf(output.content)).not.toContain('Last N:');
   });
 });
+
+describe('oecdQueryDataset #74 #77 #78 #83 #86 #87', () => {
+  beforeEach(() => {
+    Object.assign(getServerConfig(), { baseUrl: FAKE_BASE, timeoutMs: 5000 });
+    initDataService();
+    initStructureService();
+    setCanvas(undefined);
+    http.reset();
+    http.install();
+  });
+
+  afterEach(() => {
+    http.restore();
+    setCanvas(undefined);
+  });
+
+  it('#74: maps a 200 dataSet without observations to no_results with availability diagnosis', async () => {
+    const lfsFlow = 'OECD.SDD.TPS,DSD_LFS@DF_IALFS_UNE_M';
+    const noObsPayload = {
+      data: {
+        dataSets: [
+          {
+            structure: 0,
+            action: 'Information',
+            attributes: [],
+            dimensionGroupAttributes: { '~:0:~': [8] },
+          },
+        ],
+        structures: [
+          {
+            links: [
+              {
+                rel: 'datastructure',
+                urn: 'urn:sdmx:org.sdmx.infomodel.datastructure.Dataflow=OECD.SDD.TPS:DSD_LFS@DF_IALFS_UNE_M(1.0)',
+              },
+            ],
+            dimensions: {
+              dataSet: [],
+              series: [],
+              observation: [
+                { id: 'REF_AREA', keyPosition: 0, values: null },
+                { id: 'MEASURE', keyPosition: 1, values: [{ id: 'UNE_LF_M', name: 'Monthly' }] },
+                { id: 'TIME_PERIOD', keyPosition: 2, values: null },
+              ],
+            },
+            attributes: { dataSet: [], dimensionGroup: [], series: [], observation: [] },
+          },
+        ],
+      },
+    };
+    http.route(
+      {
+        match: new RegExp(`^${FAKE_BASE}/dataflow/`),
+        respond: () =>
+          Response.json({
+            data: {
+              dataStructures: [
+                {
+                  id: 'DSD_LFS',
+                  dataStructureComponents: {
+                    dimensionList: {
+                      dimensions: [
+                        { id: 'REF_AREA', position: 0 },
+                        { id: 'MEASURE', position: 1 },
+                      ],
+                      timeDimensions: [{ id: 'TIME_PERIOD' }],
+                    },
+                  },
+                },
+              ],
+            },
+          }),
+      },
+      { match: DATA_URL, respond: () => Response.json(noObsPayload) },
+      { match: new RegExp(`^${FAKE_BASE}/availableconstraint/`), respond: () => noResultsFound() },
+    );
+
+    const output = await runToolContract(oecdQueryDataset, {
+      flow_ref: lfsFlow,
+      key: 'CHN.UNE_LF_M',
+      last_n_observations: 1,
+    });
+
+    expect(output.isError).toBe(true);
+    expect(output.structuredContent).toMatchObject({
+      error: { code: JsonRpcErrorCode.NotFound, data: { reason: 'no_results' } },
+    });
+  });
+
+  it('#74: still maps a present non-object observations field to upstream_unreadable', async () => {
+    http.route({
+      match: DATA_URL,
+      respond: () =>
+        Response.json({
+          data: {
+            dataSets: [{ observations: null }],
+            structures: [{ dimensions: { observation: [] } }],
+          },
+        }),
+    });
+
+    const output = await runToolContract(oecdQueryDataset, { flow_ref: FLOW_REF, key: 'all' });
+
+    expect(output.isError).toBe(true);
+    expect(output.structuredContent).toMatchObject({
+      error: {
+        code: JsonRpcErrorCode.ServiceUnavailable,
+        data: { reason: 'upstream_unreadable', retryable: false },
+      },
+    });
+  });
+
+  it('#77: never hoists value_text on a 1-row or uniform-text result', async () => {
+    http.route({
+      match: DATA_URL,
+      respond: () =>
+        Response.json({
+          data: {
+            dataSets: [{ observations: { '0:0': ['Yes'], '0:1': ['Yes'] } }],
+            structures: [
+              {
+                dimensions: {
+                  observation: [
+                    { id: 'REF_AREA', values: [{ id: 'AUS', name: 'Australia' }] },
+                    {
+                      id: 'MEASURE',
+                      values: [
+                        { id: 'Q1', name: 'Q1' },
+                        { id: 'Q2', name: 'Q2' },
+                      ],
+                    },
+                  ],
+                },
+              },
+            ],
+          },
+        }),
+    });
+
+    const output = await runToolContract(oecdQueryDataset, { flow_ref: FLOW_REF, key: 'all' });
+    const structured = output.structuredContent as {
+      constant_columns: Record<string, unknown>;
+      rows: Record<string, unknown>[];
+    };
+
+    expect(output.isError).toBeUndefined();
+    expect(structured.constant_columns).not.toHaveProperty('value_text');
+    expect(structured.constant_columns).toHaveProperty('REF_AREA');
+    expect(structured.rows).toEqual([
+      { value: null, value_scale: 1, value_text: 'Yes', MEASURE: 'Q1', MEASURE_code: 'Q1' },
+      { value: null, value_scale: 1, value_text: 'Yes', MEASURE: 'Q2', MEASURE_code: 'Q2' },
+    ]);
+    expect(textOf(output.content)).toContain('value_text');
+    expect(textOf(output.content)).toContain('Yes');
+  });
+
+  it('#77: preserves empty string vs null as JSON in content[] and keeps HTML/punctuation verbatim', async () => {
+    const html = '<ul><li><a href=https://example.org target=_blank>*Law*</a></li></ul>';
+    http.route({
+      match: DATA_URL,
+      respond: () =>
+        Response.json({
+          data: {
+            dataSets: [
+              {
+                observations: {
+                  '0:0': ['', 0],
+                  '0:1': [null, 0],
+                  '0:2': [html, 0],
+                  '0:3': ['3', 0],
+                },
+              },
+            ],
+            structures: [
+              {
+                dimensions: {
+                  observation: [
+                    { id: 'REF_AREA', values: [{ id: 'FRA', name: 'France' }] },
+                    {
+                      id: 'MEASURE',
+                      values: [
+                        { id: 'M1', name: 'Empty' },
+                        { id: 'M2', name: 'Missing' },
+                        { id: 'M3', name: 'Legal' },
+                        { id: 'M4', name: 'NumericString' },
+                      ],
+                    },
+                  ],
+                },
+                attributes: {
+                  observation: [{ id: 'UNIT_MULT', values: [{ id: '3', name: 'Thousands' }] }],
+                },
+              },
+            ],
+          },
+        }),
+    });
+
+    const output = await runToolContract(oecdQueryDataset, { flow_ref: FLOW_REF, key: 'all' });
+    const structured = output.structuredContent as { rows: Record<string, unknown>[] };
+
+    expect(structured.rows[0]).toMatchObject({ value: null, value_scale: 1000, value_text: '' });
+    expect(structured.rows[1]).toMatchObject({ value: null, value_scale: 1000 });
+    expect(Object.hasOwn(structured.rows[1] ?? {}, 'value_text')).toBe(false);
+    expect(structured.rows[2]).toMatchObject({ value: null, value_scale: 1000, value_text: html });
+    expect(structured.rows[3]).toMatchObject({ value: null, value_scale: 1000, value_text: '3' });
+
+    // Empty string alongside null triggers JSON rendering in formatRecordTable so "" != null.
+    const text = textOf(output.content);
+    expect(text).toContain('```json');
+    expect(text).toContain('"value_text": ""');
+    expect(text).toContain(html);
+  });
+
+  it('#78: hoistConstantColumns preserves colliding lowercase source whether varying or constant', async () => {
+    const payload = (varying: boolean) => ({
+      data: {
+        dataSets: [
+          {
+            observations: {
+              '0:0': [10, 0],
+              '0:1': [20, varying ? 1 : 0],
+            },
+          },
+        ],
+        structures: [
+          {
+            dimensions: {
+              observation: [
+                { id: 'REF_AREA', values: [{ id: 'USA', name: 'United States' }] },
+                { id: 'TIME_PERIOD', values: [{ id: '2021' }, { id: '2022' }] },
+              ],
+            },
+            attributes: {
+              observation: [
+                {
+                  id: 'source',
+                  values: [
+                    { id: 'UNSD', name: 'UNSD' },
+                    { id: 'IMF', name: 'IMF' },
+                  ],
+                },
+              ],
+            },
+          },
+        ],
+      },
+    });
+
+    http.route({ match: DATA_URL, once: true, respond: () => Response.json(payload(true)) });
+    const varyingOut = await runToolContract(oecdQueryDataset, { flow_ref: FLOW_REF, key: 'all' });
+    expect(varyingOut.structuredContent).toMatchObject({
+      source: 'OECD',
+      rows: [
+        { value: 10, value_scale: 1, TIME_PERIOD: '2021', source: 'UNSD', source_code: 'UNSD' },
+        { value: 20, value_scale: 1, TIME_PERIOD: '2022', source: 'IMF', source_code: 'IMF' },
+      ],
+    });
+    expect(
+      (varyingOut.structuredContent as { constant_columns: Record<string, unknown> })
+        .constant_columns,
+    ).not.toHaveProperty('source');
+
+    http.route({ match: DATA_URL, once: true, respond: () => Response.json(payload(false)) });
+    const constantOut = await runToolContract(oecdQueryDataset, { flow_ref: FLOW_REF, key: 'all' });
+    expect(constantOut.structuredContent).toMatchObject({
+      source: 'OECD',
+      constant_columns: {
+        REF_AREA: { code: 'USA', label: 'United States' },
+        source: { code: 'UNSD', label: 'UNSD' },
+      },
+      rows: [
+        { value: 10, value_scale: 1, TIME_PERIOD: '2021' },
+        { value: 20, value_scale: 1, TIME_PERIOD: '2022' },
+      ],
+    });
+  });
+
+  it('#83: trims flow_ref (ends + around comma), key, start_period, end_period, and canvas_id', async () => {
+    const expectedUrl = `${FAKE_BASE}/data/OECD.SDD.NAD,DSD_NAAG%40DF_NAAG_I/all?dimensionAtObservation=AllDimensions&startPeriod=2020&endPeriod=2022`;
+    http.route({ match: expectedUrl, respond: () => Response.json(DATA_RESPONSE) });
+
+    const output = await runToolContract(oecdQueryDataset, {
+      flow_ref: '  OECD.SDD.NAD , DSD_NAAG@DF_NAAG_I  ',
+      key: ' all ',
+      start_period: ' 2020 ',
+      end_period: ' 2022 ',
+      canvas_id: ' canvas-001 ',
+    });
+
+    expect(output.isError).toBeUndefined();
+    expect(http.calls.map((c) => c.request.url)).toEqual([expectedUrl]);
+    expect(output.structuredContent).toMatchObject({
+      query_flow_ref: FLOW_REF,
+      query_key: 'all',
+      query_start_period: '2020',
+      query_end_period: '2022',
+    });
+
+    // Whitespace-only key/start_period/end_period match empty string behavior.
+    http.reset();
+    const blankUrl = `${FAKE_BASE}/data/OECD.SDD.NAD,DSD_NAAG%40DF_NAAG_I/?dimensionAtObservation=AllDimensions`;
+    http.route({ match: blankUrl, respond: () => Response.json(DATA_RESPONSE) });
+    const blankOut = await runToolContract(oecdQueryDataset, {
+      flow_ref: FLOW_REF,
+      key: '   ',
+      start_period: '   ',
+      end_period: '  ',
+    });
+    expect(blankOut.isError).toBeUndefined();
+    expect(blankOut.structuredContent).toMatchObject({ query_key: '' });
+    expect(blankOut.structuredContent).not.toHaveProperty('query_start_period');
+    expect(blankOut.structuredContent).not.toHaveProperty('query_end_period');
+
+    // Internal spaces in flow_ref, key, or whitespace-only flow_ref/canvas_id still fail with 0 requests.
+    http.reset();
+    for (const badFlow of [
+      '   ',
+      'OECD SDD.NAD,DSD_NAAG@DF_NAAG_I',
+      'OECD.SDD.NAD,DSD_NAAG @ DF_NAAG_I',
+    ]) {
+      const bad = await runToolContract(oecdQueryDataset, { flow_ref: badFlow, key: 'all' });
+      expect(bad.isError).toBe(true);
+      expect(bad.structuredContent).toMatchObject({
+        error: { code: JsonRpcErrorCode.ValidationError, data: { reason: 'invalid_flow_ref' } },
+      });
+    }
+    const badCanvas = await runToolContract(oecdQueryDataset, {
+      flow_ref: FLOW_REF,
+      key: 'all',
+      canvas_id: '   ',
+    });
+    expect(badCanvas.isError).toBe(true);
+    expect(badCanvas.structuredContent).toMatchObject({
+      error: { code: JsonRpcErrorCode.InvalidParams, data: { reason: 'invalid_arguments' } },
+    });
+    expect(http.calls).toHaveLength(0);
+  });
+
+  it('#86: stage: true with DataCanvas disabled returns all rows inline with a notice', async () => {
+    const schema = z.toJSONSchema(oecdQueryDataset.input, { io: 'input' }) as {
+      properties: Record<string, { default?: unknown; pattern?: string; type?: string }>;
+      required?: string[];
+    };
+    expect(schema.properties.stage).toMatchObject({ type: 'boolean', default: false });
+    expect(schema.required).not.toContain('stage');
+    expect(schema.properties.canvas_id).toMatchObject({
+      type: 'string',
+      pattern: '^[A-Za-z0-9_-]{10}$',
+    });
+
+    http.route({ match: DATA_URL, respond: () => Response.json(DATA_RESPONSE) });
+
+    const output = await runToolContract(oecdQueryDataset, {
+      flow_ref: FLOW_REF,
+      key: 'all',
+      canvas_id: 'unknown001',
+      stage: true,
+    });
+
+    expect(output.isError).toBeUndefined();
+    const structured = output.structuredContent as {
+      canvas_id?: string;
+      notice?: string;
+      row_count: number;
+      rows: unknown[];
+      table_name?: string;
+      truncated?: boolean;
+    };
+    expect(structured.row_count).toBe(2);
+    expect(structured.rows).toHaveLength(2);
+    expect(structured.canvas_id).toBeUndefined();
+    expect(structured.table_name).toBeUndefined();
+    expect(structured.truncated).toBeUndefined();
+    expect(structured.notice).toMatch(/DataCanvas is disabled.*nothing was staged/i);
+    expect(textOf(output.content)).toMatch(/DataCanvas is disabled.*nothing was staged/i);
+  });
+
+  it('#86: format() renders canvas_id and table_name when staged without truncation and keeps describe/query out of format()', () => {
+    const text = textOf(
+      oecdQueryDataset.format?.({
+        rows: [{ value: 10, value_scale: 1, TIME_PERIOD: '2024' }],
+        row_count: 1,
+        constant_columns: {},
+        query_flow_ref: FLOW_REF,
+        query_key: 'all',
+        canvas_id: 'canvas-001',
+        table_name: 'spilled_1234abcd',
+        source: 'OECD',
+      }) ?? [],
+    );
+
+    expect(text).toContain('Not truncated — all 1 rows');
+    expect(text).toContain('canvas-001');
+    expect(text).toContain('spilled_1234abcd');
+    expect(text).not.toContain('oecd_dataframe_describe');
+    expect(text).not.toContain('oecd_dataframe_query');
+  });
+
+  it('#87: invalid_flow_ref recovery uses the pinned search-by-dataflow-ID wording', () => {
+    expect(declaredRecovery(oecdQueryDataset, 'invalid_flow_ref')).toBe(
+      'Obtain valid flow_ref values from oecd_search_datasets — search by the dataflow ID if you only lack the agency — and pass one unchanged, e.g. "OECD.SDD.NAD,DSD_NAAG@DF_NAAG_I".',
+    );
+  });
+});

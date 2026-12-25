@@ -103,13 +103,13 @@ export async function toolWireFailure<T extends ToolDefinition>(
   return { error, text };
 }
 
-/**
- * Reads a resource URI through the framework's resource handler factory, served
- * by `createWorkerHandler` over a modern `resources/read` request, and returns
- * the JSON-RPC error. Resources have no contract runner; this is the path on
- * which the declared `recovery` is filled in.
- */
-export async function resourceWireError(def: ResourceDefinition, uri: string): Promise<WireError> {
+async function postResourceRead(
+  def: ResourceDefinition,
+  uri: string,
+): Promise<{
+  error?: WireError;
+  result?: { contents?: Array<{ mimeType?: string; text?: string; uri: string }> };
+}> {
   const handler = createWorkerHandler({ name: 'oecd-mcp-server', resources: [def] });
   const meta = {
     'io.modelcontextprotocol/protocolVersion': PROTOCOL_VERSION,
@@ -138,7 +138,42 @@ export async function resourceWireError(def: ResourceDefinition, uri: string): P
   );
   const text = await response.text();
   const frame = text.startsWith('{') ? text : (text.match(/^data: (.*)$/m)?.[1] ?? text);
-  const body = JSON.parse(frame) as { error?: WireError };
-  if (!body.error) throw new Error(`resources/read of ${uri} did not fail: ${text}`);
+  return JSON.parse(frame) as {
+    error?: WireError;
+    result?: { contents?: Array<{ mimeType?: string; text?: string; uri: string }> };
+  };
+}
+
+/**
+ * Reads a resource URI through the framework's resource handler factory, served
+ * by `createWorkerHandler` over a modern `resources/read` request, and returns
+ * the parsed JSON payload from `result.contents[0].text`.
+ */
+export async function resourceWireRead<T = unknown>(
+  def: ResourceDefinition,
+  uri: string,
+): Promise<T> {
+  const body = await postResourceRead(def, uri);
+  if (body.error) {
+    throw new Error(`resources/read of ${uri} failed: ${JSON.stringify(body.error)}`);
+  }
+  const text = body.result?.contents?.[0]?.text;
+  if (typeof text !== 'string') {
+    throw new Error(`resources/read of ${uri} returned no text content`);
+  }
+  return JSON.parse(text) as T;
+}
+
+/**
+ * Reads a resource URI through the framework's resource handler factory, served
+ * by `createWorkerHandler` over a modern `resources/read` request, and returns
+ * the JSON-RPC error. Resources have no contract runner; this is the path on
+ * which the declared `recovery` is filled in.
+ */
+export async function resourceWireError(def: ResourceDefinition, uri: string): Promise<WireError> {
+  const body = await postResourceRead(def, uri);
+  if (!body.error) {
+    throw new Error(`resources/read of ${uri} did not fail: ${JSON.stringify(body)}`);
+  }
   return body.error;
 }

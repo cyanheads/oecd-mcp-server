@@ -12,6 +12,7 @@ const DATAFLOW_URN =
 /** An optional edition selector. Omitting it asks OECD for the latest edition. */
 export const dataflowVersionInput = z
   .string()
+  .trim()
   .regex(VERSION_PATTERN, 'Use a dot-separated numeric SDMX version such as 1.1.')
   .optional()
   .describe('Published dataflow edition, for example 1.1. Omit to use the latest edition.');
@@ -25,6 +26,17 @@ export function sdmxVersion(value: unknown): string | undefined {
 export function versionFromDataflowUrn(urn: unknown, flowRef: string): string | undefined {
   if (typeof urn !== 'string') return;
   const match = DATAFLOW_URN.exec(urn);
-  if (match && `${match[1]},${match[2]}` === flowRef) return match[3];
+  if (!match) return;
+  const commaIdx = flowRef.indexOf(',');
+  if (commaIdx < 0) return;
+  const agencyId = flowRef.slice(0, commaIdx).trim().toLowerCase();
+  const flowId = flowRef
+    .slice(commaIdx + 1)
+    .trim()
+    .toLowerCase();
+  const [, urnAgency, urnFlowId, version] = match;
+  if (urnAgency?.toLowerCase() === agencyId && urnFlowId?.toLowerCase() === flowId) {
+    return version;
+  }
   return;
 }

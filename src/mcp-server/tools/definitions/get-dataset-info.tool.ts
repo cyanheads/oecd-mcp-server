@@ -10,6 +10,9 @@ import { upstreamRefusal } from '@/services/oecd-http/oecd-http.js';
 import { UpstreamBudget } from '@/services/oecd-http/upstream-budget.js';
 import { dataflowVersionInput } from '@/services/oecd-structure/dataflow-version.js';
 import {
+  type DataflowVersionsOutcome,
+  type DataLastUpdatedOutcome,
+  formatFlowRef,
   getStructureService,
   isDataflowNotFound,
   parseFlowRef,
@@ -41,6 +44,12 @@ export const oecdGetDatasetInfo = tool('oecd_get_dataset_info', {
   output: z.object({
     flow_ref: z.string().describe('The resolved flow reference.'),
     version: z.string().optional().describe('Resolved dataflow edition.'),
+    data_last_updated: z
+      .string()
+      .optional()
+      .describe(
+        'ISO-8601 UTC timestamp of when OECD last updated observations for this edition, from its content constraint (validFrom). Omitted when unavailable.',
+      ),
     published_versions: z
       .array(z.string().describe('Published dataflow edition.'))
       .optional()
@@ -65,8 +74,7 @@ export const oecdGetDatasetInfo = tool('oecd_get_dataset_info', {
             name: z
               .string()
               .describe(
-                'Concept name for the dimension — e.g. "Reference area" for REF_AREA. ' +
-                  'Repeats the id when no concept name was resolved.',
+                'Concept name for the dimension — e.g. "Reference area" for REF_AREA. Repeats the id when no concept name was resolved.',
               ),
             position: z
               .number()
@@ -106,8 +114,44 @@ export const oecdGetDatasetInfo = tool('oecd_get_dataset_info', {
     key_example: z
       .string()
       .describe(
-        'Example dot-delimited key with wildcards — each dot corresponds to one dimension in position order. ' +
-          'Empty segments are wildcards. Replace with actual codes from oecd_get_dimension_values.',
+        'Example dot-delimited key with wildcards — each dot corresponds to one dimension in position order. Empty segments are wildcards. Replace with actual codes from oecd_get_dimension_values.',
+      ),
+    default_selection: z
+      .object({
+        key: z
+          .string()
+          .optional()
+          .describe(
+            'Dot-delimited key from the OECD Data Explorer default view. Omitted when the default sets only time or count keywords. Published defaults can name retired or empty codes — verify with oecd_get_dimension_values passing this key.',
+          ),
+        start_period: z
+          .string()
+          .optional()
+          .describe(
+            'Default lower period bound (TIME_PERIOD_START) as published, usable as start_period in oecd_query_dataset.',
+          ),
+        end_period: z
+          .string()
+          .optional()
+          .describe(
+            'Default upper period bound (TIME_PERIOD_END) as published, usable as end_period in oecd_query_dataset.',
+          ),
+        last_n_observations: z
+          .number()
+          .optional()
+          .describe(
+            'Default trailing observation count per series (LASTNOBSERVATIONS), usable as last_n_observations in oecd_query_dataset. Suppressed when end_period is present because OECD applies last-N before end_period.',
+          ),
+        last_n_periods: z
+          .number()
+          .optional()
+          .describe(
+            'Default trailing period count across the dataflow (LASTNPERIODS) from the Data Explorer view; informational only (not a query parameter).',
+          ),
+      })
+      .optional()
+      .describe(
+        'Default Data Explorer selection published in the dataflow DEFAULT annotation. Published defaults can name retired or empty codes — pass key to oecd_get_dimension_values to verify available codes. Omitted when absent or malformed.',
       ),
     resources: z
       .array(
@@ -126,14 +170,21 @@ export const oecdGetDatasetInfo = tool('oecd_get_dataset_info', {
       ),
     source: z.literal('OECD').describe('Data source attribution — always "OECD".'),
   }),
+  enrichment: {
+    notice: z
+      .string()
+      .optional()
+      .describe(
+        'Present when a best-effort enrichment (published editions or data last-updated date) could not be read.',
+      ),
+  },
   errors: [
     {
       reason: 'invalid_flow_ref',
       code: JsonRpcErrorCode.ValidationError,
       when: 'The flow_ref parameter matches neither the {agencyID},{dsd_id}@{df_id} nor the {agencyID},{df_id} format.',
       recovery:
-        'Obtain valid flow_ref values from oecd_search_datasets and pass one unchanged, ' +
-        'e.g. "OECD.SDD.NAD,DSD_NAAG@DF_NAAG_I".',
+        'Obtain valid flow_ref values from oecd_search_datasets — search by the dataflow ID if you only lack the agency — and pass one unchanged, e.g. "OECD.SDD.NAD,DSD_NAAG@DF_NAAG_I".',
     },
     {
       reason: 'dataflow_not_found',
@@ -203,19 +254,20 @@ export const oecdGetDatasetInfo = tool('oecd_get_dataset_info', {
         `flow_ref "${input.flow_ref}" is not in the expected {agencyID},{dsd_id}@{df_id} or {agencyID},{df_id} format`,
       );
     }
+    const flowRef = formatFlowRef(parts);
 
-    ctx.log.info('Fetching OECD datastructure', { flowRef: input.flow_ref });
+    ctx.log.info('Fetching OECD datastructure', { flowRef });
 
     const budget = new UpstreamBudget(ctx.signal);
     const service = getStructureService();
     let dsd: OecdDataStructure;
     try {
-      dsd = await service.fetchDataStructure(budget, input.flow_ref, input.version);
+      dsd = await service.fetchDataStructure(budget, flowRef, input.version);
     } catch (err) {
       if (err instanceof Error && isDataflowNotFound(err)) {
         throw ctx.fail(
           'dataflow_not_found',
-          input.version === undefined ? `Dataflow not found: ${input.flow_ref}` : err.message,
+          input.version === undefined ? `Dataflow not found: ${flowRef}` : err.message,
         );
       }
       const refusal = upstreamRefusal(err);
@@ -226,28 +278,70 @@ export const oecdGetDatasetInfo = tool('oecd_get_dataset_info', {
     }
 
     if (!dsd.dimensions.length) {
-      throw ctx.fail('dataflow_not_found', `Dataflow ${input.flow_ref} returned no dimensions`);
+      throw ctx.fail('dataflow_not_found', `Dataflow ${flowRef} returned no dimensions`);
     }
 
-    // Edition discovery is an independent enrichment. Keep its failure from
-    // blocking a structure that has already resolved successfully.
-    const editions =
-      dsd.version === undefined
-        ? undefined
-        : await service.fetchDataflowVersions(budget.within(1500), input.flow_ref, dsd.dataRoot);
+    // Edition discovery and last-updated date are independent best-effort
+    // enrichments sharing one 1.5 s cap so neither blocks a resolved structure.
+    let editionsOutcome: DataflowVersionsOutcome | undefined;
+    let lastUpdatedOutcome: DataLastUpdatedOutcome | undefined;
+    if (dsd.version !== undefined) {
+      const enrichmentBudget = budget.within(1500);
+      const lookupFlowRef = dsd.canonicalFlowRef ?? flowRef;
+      [editionsOutcome, lastUpdatedOutcome] = await Promise.all([
+        service.fetchDataflowVersions(enrichmentBudget, lookupFlowRef, dsd.dataRoot),
+        service.fetchDataLastUpdated(enrichmentBudget, lookupFlowRef, dsd.version, dsd.dataRoot),
+      ]);
+    }
+
+    const notes: string[] = [];
+    if (editionsOutcome?.kind === 'failed') {
+      notes.push(
+        'Published editions could not be read, so earlier editions may exist. Call again to list them.',
+      );
+    }
+    if (lastUpdatedOutcome?.kind === 'failed') {
+      notes.push('The data last-updated date could not be read. Call again to check it.');
+    }
+    if (notes.length > 0) ctx.enrich.notice(notes.join(' '));
+
+    const publishedVersions =
+      editionsOutcome?.kind === 'read' && editionsOutcome.versions.length > 0
+        ? editionsOutcome.versions
+        : undefined;
+    const dataLastUpdated =
+      lastUpdatedOutcome?.kind === 'read' ? lastUpdatedOutcome.lastUpdated : undefined;
 
     // Build a wildcard key example
     const keyExample = dsd.dimensions.map(() => '').join('.');
+    const defaultSelection = dsd.defaultSelection
+      ? {
+          ...(dsd.defaultSelection.key !== undefined ? { key: dsd.defaultSelection.key } : {}),
+          ...(dsd.defaultSelection.startPeriod !== undefined
+            ? { start_period: dsd.defaultSelection.startPeriod }
+            : {}),
+          ...(dsd.defaultSelection.endPeriod !== undefined
+            ? { end_period: dsd.defaultSelection.endPeriod }
+            : {}),
+          ...(dsd.defaultSelection.lastNObservations !== undefined
+            ? { last_n_observations: dsd.defaultSelection.lastNObservations }
+            : {}),
+          ...(dsd.defaultSelection.lastNPeriods !== undefined
+            ? { last_n_periods: dsd.defaultSelection.lastNPeriods }
+            : {}),
+        }
+      : undefined;
 
     ctx.log.info('Datastructure fetched', {
-      flowRef: input.flow_ref,
+      flowRef,
       dimensionCount: dsd.dimensions.length,
     });
 
     return {
-      flow_ref: input.flow_ref,
+      flow_ref: flowRef,
       ...(dsd.version === undefined ? {} : { version: dsd.version }),
-      ...(editions === undefined ? {} : { published_versions: editions }),
+      ...(dataLastUpdated === undefined ? {} : { data_last_updated: dataLastUpdated }),
+      ...(publishedVersions === undefined ? {} : { published_versions: publishedVersions }),
       ...(dsd.name !== undefined ? { name: dsd.name } : {}),
       ...(dsd.description !== undefined ? { description: dsd.description } : {}),
       dimensions: dsd.dimensions.map((d) => ({
@@ -264,6 +358,7 @@ export const oecdGetDatasetInfo = tool('oecd_get_dataset_info', {
           }
         : undefined,
       key_example: keyExample,
+      ...(defaultSelection !== undefined ? { default_selection: defaultSelection } : {}),
       ...(dsd.conceptLookupFailedFor
         ? { concept_lookup_failed_for: dsd.conceptLookupFailedFor }
         : {}),
@@ -288,9 +383,35 @@ export const oecdGetDatasetInfo = tool('oecd_get_dataset_info', {
       ]);
     }
 
+    const defaultParts: string[] = [];
+    if (result.default_selection) {
+      const ds = result.default_selection;
+      if (ds.key !== undefined) defaultParts.push(`key=${escapeMarkdownInline(ds.key)}`);
+      if (ds.start_period !== undefined) {
+        defaultParts.push(`start_period=${escapeMarkdownInline(ds.start_period)}`);
+      }
+      if (ds.end_period !== undefined) {
+        defaultParts.push(`end_period=${escapeMarkdownInline(ds.end_period)}`);
+      }
+      if (ds.last_n_observations !== undefined) {
+        defaultParts.push(`last_n_observations=${ds.last_n_observations}`);
+      }
+      if (ds.last_n_periods !== undefined) {
+        defaultParts.push(`last_n_periods=${ds.last_n_periods}`);
+      }
+    }
+
     const lines = [
       `**Dataflow: ${escapeMarkdownInline(result.flow_ref)}**`,
-      ...(result.version ? [`Edition: ${result.version}`] : []),
+      ...(result.version
+        ? [
+            result.data_last_updated
+              ? `Edition: ${result.version} (data last updated: ${escapeMarkdownInline(result.data_last_updated)})`
+              : `Edition: ${result.version}`,
+          ]
+        : result.data_last_updated
+          ? [`Data last updated: ${escapeMarkdownInline(result.data_last_updated)}`]
+          : []),
       ...(result.published_versions
         ? [`Published editions: ${result.published_versions.join(', ')}`]
         : []),
@@ -306,6 +427,7 @@ export const oecdGetDatasetInfo = tool('oecd_get_dataset_info', {
         : []),
       '',
       `**Key example (all wildcards):** ${escapeMarkdownInline(result.key_example || '.')}`,
+      ...(defaultParts.length > 0 ? [`**Default selection:** ${defaultParts.join(', ')}`] : []),
       'Replace empty segments with codes from oecd_get_dimension_values.',
       ...(result.resources?.length
         ? [

@@ -15,6 +15,7 @@ import MarkdownIt from 'markdown-it';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { getServerConfig } from '@/config/server-config.js';
 import { oecdGetDimensionValues } from '@/mcp-server/tools/definitions/get-dimension-values.tool.js';
+import * as availabilityModule from '@/services/oecd-structure/availability.js';
 import { initStructureService } from '@/services/oecd-structure/oecd-structure-service.js';
 import { declaredRecovery, toolWireError, toolWireFailure } from '../helpers/error-contract.js';
 import { cacheableJson, noResultsFound } from '../helpers/oecd-response.js';
@@ -2354,5 +2355,686 @@ describe('oecdGetDimensionValues hierarchy (parent)', () => {
       codes: [],
       notice: 'OECD records no observations for this dataflow.',
     });
+  });
+});
+
+// ── Upstream invalid_period (#79), folded matching (#80), country aliases (#76),
+//    trimming & case-insensitive dimension_id (#83), and invalid_flow_ref (#87) ──
+
+/** DSD with REF_AREA pointing at CL_AREA (matching live DF_IALFS_UNE_M structure). */
+const AREA_DSD_RESPONSE = {
+  data: {
+    dataStructures: [
+      {
+        annotations: [],
+        dataStructureComponents: {
+          dimensionList: {
+            dimensions: [
+              {
+                id: 'REF_AREA',
+                position: 0,
+                name: 'Reference area',
+                localRepresentation: {
+                  enumeration: 'urn:sdmx:org.sdmx.infomodel.codelist.Codelist=OECD:CL_AREA(1.1)',
+                },
+              },
+              {
+                id: 'FREQ',
+                position: 1,
+                name: 'Frequency',
+                localRepresentation: {
+                  enumeration: 'urn:sdmx:org.sdmx.infomodel.codelist.Codelist=OECD:CL_FREQ(1.0)',
+                },
+              },
+            ],
+            timeDimensions: [
+              {
+                id: 'TIME_PERIOD',
+                name: 'Time Period',
+              },
+            ],
+          },
+        },
+      },
+    ],
+  },
+};
+
+/** Real OECD CL_AREA/1.1 entries (plus 2 FRA children) from live validation captures. */
+const AREA_CODELIST_RESPONSE = {
+  data: {
+    codelists: [
+      {
+        codes: [
+          { id: 'AUS', name: 'Australia' },
+          { id: 'AUT', name: 'Austria' },
+          { id: 'CZE', name: 'Czechia' },
+          { id: 'FRA', name: 'France' },
+          { id: 'FR1', name: 'Île-de-France', parent: 'FRA' },
+          { id: 'FRB', name: 'Centre — Val de Loire', parent: 'FRA' },
+          { id: 'KOR', name: 'Korea' },
+          { id: 'NLD', name: 'Netherlands' },
+          { id: 'TUR', name: 'Türkiye' },
+          { id: 'GBR', name: 'United Kingdom' },
+          { id: 'USA', name: 'United States' },
+          { id: 'OECDXUSAJPNEA17', name: 'OECD countries except USA, JPN and euro area' },
+          { id: 'OECDA', name: 'OECD America' },
+          { id: 'AXOECD', name: 'Non-OECD America' },
+          { id: 'ASM', name: 'American Samoa' },
+          { id: 'CHN', name: 'China (People’s Republic of)' },
+          { id: 'CIV', name: 'Côte d’Ivoire' },
+          { id: 'PRK', name: 'Democratic People’s Republic of Korea' },
+          { id: 'RUS', name: 'Russia' },
+          { id: 'UKR', name: 'Ukraine' },
+        ],
+      },
+    ],
+  },
+};
+
+/** Combined CL_AREA/1.1 + CL_REGIONAL/2.9 entries for Unicode folding tests (#80). */
+const FOLD_CODELIST_RESPONSE = {
+  data: {
+    codelists: [
+      {
+        codes: [
+          ...AREA_CODELIST_RESPONSE.data.codelists[0]!.codes,
+          { id: 'PL71', name: 'Łódź', parent: 'POL' },
+          { id: 'PL711', name: 'Miasto Łódź', parent: 'PL71' },
+          { id: 'PL712', name: 'Łódzki', parent: 'PL71' },
+          { id: 'TR213', name: 'Kırklareli', parent: 'TR21' },
+          { id: 'AT331', name: 'Außerfern', parent: 'AT33' },
+          { id: 'NO06', name: 'Trøndelag', parent: 'NOR' },
+          { id: 'TR310', name: 'İzmir', parent: 'TR31' },
+          { id: 'RS_D', name: 'Đakovo' },
+          { id: 'S8_X', name: 'Southeastern Asia\u00A0unspecified' },
+          { id: 'NON_HYPH', name: 'Non\u2011OECD 2030\u20132060' },
+        ],
+      },
+    ],
+  },
+};
+
+describe('oecdGetDimensionValues upstream invalid_period (#79)', () => {
+  let fake: ScriptedFetch | undefined;
+
+  function serveSimple(): ScriptedFetch {
+    fake = installScriptedFetch((url) =>
+      url.includes('/codelist/') ? json(CODELIST_RESPONSE) : json(DSD_RESPONSE),
+    );
+    return fake;
+  }
+
+  beforeEach(() => {
+    vi.restoreAllMocks();
+    process.env.OECD_BASE_URL = FAKE_BASE;
+    process.env.OECD_TIMEOUT_MS = '5000';
+    initStructureService();
+  });
+
+  afterEach(() => {
+    const installed = fake;
+    fake = undefined;
+    installed?.restore();
+  });
+
+  it('fails with invalid_period carrying OECD text when readAvailability returns invalid_period', async () => {
+    serveSimple();
+    const detail = 'Semantic Error - Invalid Date Format `2024Q1`';
+    vi.spyOn(availabilityModule, 'readAvailability').mockResolvedValueOnce({
+      kind: 'invalid_period',
+      detail,
+    });
+
+    const { error, text } = await toolWireFailure(oecdGetDimensionValues, {
+      flow_ref: FLOW_REF,
+      dimension_id: 'FREQ',
+      start_period: '2024Q1',
+    });
+
+    const hint = declaredRecovery(oecdGetDimensionValues, 'invalid_period');
+    expect(error).toMatchObject({
+      code: JsonRpcErrorCode.ValidationError,
+      message: `OECD rejected the time range for ${FLOW_REF}: ${detail}`,
+      data: {
+        reason: 'invalid_period',
+        recovery: { hint },
+      },
+    });
+    expect(text).toContain('Semantic Error - Invalid Date Format');
+    expect(text).toContain('2024Q1');
+    expect(text).toContain(hint);
+  });
+
+  it('still degrades to the codelist on a non-date availability failure (403)', async () => {
+    serveSimple();
+    vi.spyOn(availabilityModule, 'readAvailability').mockResolvedValueOnce({
+      kind: 'failed',
+      failure: 'OECD answered HTTP 403',
+    });
+
+    const result = await runToolContract(oecdGetDimensionValues, {
+      flow_ref: FLOW_REF,
+      dimension_id: 'FREQ',
+      start_period: '2024',
+    });
+
+    expect(result.isError).toBeFalsy();
+    expect(result.structuredContent).toMatchObject({
+      available_only: false,
+      code_count: 3,
+      notice: expect.stringContaining('Availability could not be read (OECD answered HTTP 403)'),
+    });
+  });
+
+  it('documents unparseable upstream periods in the invalid_period error contract', () => {
+    const entry = oecdGetDimensionValues.errors?.find((e) => e.reason === 'invalid_period');
+    expect(entry?.when).toContain('OECD could not parse');
+    expect(entry?.recovery).toMatch(/2024-Q1/);
+    expect(entry?.recovery).toMatch(/OECD/i);
+  });
+});
+
+describe('oecdGetDimensionValues folded query matching (#80)', () => {
+  let fake: ScriptedFetch | undefined;
+
+  function serveArea(): ScriptedFetch {
+    fake = installScriptedFetch((url) => {
+      if (url.includes('/codelist/OECD/CL_AREA/')) return json(FOLD_CODELIST_RESPONSE);
+      if (url.includes('/codelist/')) return json(CODELIST_RESPONSE);
+      return json(AREA_DSD_RESPONSE);
+    });
+    return fake;
+  }
+
+  beforeEach(() => {
+    vi.restoreAllMocks();
+    process.env.OECD_BASE_URL = FAKE_BASE;
+    process.env.OECD_TIMEOUT_MS = '5000';
+    initStructureService();
+  });
+
+  afterEach(() => {
+    const installed = fake;
+    fake = undefined;
+    installed?.restore();
+  });
+
+  it.each([
+    ['turkiye', ['TUR'], ['Türkiye']],
+    ["Cote d'Ivoire", ['CIV'], ['Côte d’Ivoire']],
+    [
+      "people's republic",
+      ['CHN', 'PRK'],
+      ['China (People’s Republic of)', 'Democratic People’s Republic of Korea'],
+    ],
+    ['lodz', ['PL71', 'PL711', 'PL712'], ['Łódź', 'Miasto Łódź', 'Łódzki']],
+    ['kirklareli', ['TR213'], ['Kırklareli']],
+    ['ausserfern', ['AT331'], ['Außerfern']],
+    ['trondelag', ['NO06'], ['Trøndelag']],
+    ['izmir', ['TR310'], ['İzmir']],
+    ['dakovo', ['RS_D'], ['Đakovo']],
+    ['centre - val', ['FRB'], ['Centre — Val de Loire']],
+    ['non-oecd 2030−2060', ['NON_HYPH'], ['Non\u2011OECD 2030\u20132060']],
+    ['asia unspecified', ['S8_X'], ['Southeastern Asia\u00A0unspecified']],
+  ])(
+    'matches %j across accents, apostrophes, dashes, and NBSP while preserving OECD spelling',
+    async (query, expectedIds, expectedNames) => {
+      serveArea();
+
+      const result = await runToolContract(oecdGetDimensionValues, {
+        flow_ref: FLOW_REF,
+        dimension_id: 'REF_AREA',
+        query,
+      });
+
+      const sc = result.structuredContent as {
+        codes: Array<{ id: string; name: string }>;
+        notice?: string;
+      };
+      expect(sc.codes.map((c) => c.id)).toEqual(expectedIds);
+      expect(sc.codes.map((c) => c.name)).toEqual(expectedNames);
+      expect(sc.notice).toBeUndefined();
+      for (const name of expectedNames) {
+        expect(textOf(result)).toContain(name);
+      }
+    },
+  );
+
+  it.each(['\u0301', ' \u0301\u0308 '])(
+    'returns 0 codes with a miss notice when non-blank query %j folds to empty',
+    async (query) => {
+      serveArea();
+
+      const result = await runToolContract(oecdGetDimensionValues, {
+        flow_ref: FLOW_REF,
+        dimension_id: 'REF_AREA',
+        query,
+      });
+
+      const trimmed = query.trim();
+      expect(result.structuredContent).toMatchObject({
+        code_count: 0,
+        codes: [],
+        effectiveQuery: trimmed,
+        notice: `No code in REF_AREA matches "${trimmed}". Try a shorter term, or omit query to page the full 30-code list.`,
+      });
+      expect(renderedOf(result)).toContain(`No code in REF_AREA matches "${trimmed}".`);
+    },
+  );
+
+  it.each([undefined, '', '   '])(
+    'lists all codes when query is omitted or whitespace-only (%j)',
+    async (query) => {
+      serveArea();
+
+      const result = await runToolContract(oecdGetDimensionValues, {
+        flow_ref: FLOW_REF,
+        dimension_id: 'REF_AREA',
+        ...(query === undefined ? {} : { query }),
+      });
+
+      expect(result.structuredContent).toMatchObject({ code_count: 30 });
+      expect(result.structuredContent).not.toHaveProperty('effectiveQuery');
+      expect(result.structuredContent).not.toHaveProperty('notice');
+    },
+  );
+});
+
+describe('oecdGetDimensionValues country-name aliases (#76)', () => {
+  let fake: ScriptedFetch | undefined;
+
+  function serveArea(availability?: ScriptedAnswer): ScriptedFetch {
+    fake = installScriptedFetch((url) => {
+      if (url.includes('/availableconstraint/')) {
+        if (!availability) throw new Error(`Unexpected availability request: ${url}`);
+        return availability;
+      }
+      if (url.includes('/codelist/OECD/CL_AREA/')) return json(AREA_CODELIST_RESPONSE);
+      if (url.includes('/codelist/')) return json(CODELIST_RESPONSE);
+      return json(AREA_DSD_RESPONSE);
+    });
+    return fake;
+  }
+
+  beforeEach(() => {
+    vi.restoreAllMocks();
+    process.env.OECD_BASE_URL = FAKE_BASE;
+    process.env.OECD_TIMEOUT_MS = '5000';
+    initStructureService();
+  });
+
+  afterEach(() => {
+    const installed = fake;
+    fake = undefined;
+    installed?.restore();
+  });
+
+  it.each([
+    ['South Korea', 'KOR', 'Korea', ['KOR']],
+    ['North Korea', 'PRK', 'Democratic People’s Republic of Korea', ['PRK']],
+    ['Turkey', 'TUR', 'Türkiye', ['TUR']],
+    ['Czech Republic', 'CZE', 'Czechia', ['CZE']],
+    ['UK', 'GBR', 'United Kingdom', ['GBR', 'UKR']],
+    ['Great Britain', 'GBR', 'United Kingdom', ['GBR']],
+    ['us', 'USA', 'United States', ['USA', 'AUS', 'AUT', 'OECDXUSAJPNEA17', 'RUS']],
+    ['America', 'USA', 'United States', ['USA', 'OECDA', 'AXOECD', 'ASM']],
+    ['Holland', 'NLD', 'Netherlands', ['NLD']],
+  ])(
+    'resolves alias %j to %s (%s) prepended without duplicates and emits the alias notice on both surfaces',
+    async (query, expectedId, expectedName, expectedIds) => {
+      serveArea();
+
+      const result = await runToolContract(oecdGetDimensionValues, {
+        flow_ref: FLOW_REF,
+        dimension_id: 'REF_AREA',
+        query,
+      });
+
+      const expectedNotice = `"${query}" matched as ${expectedId} (${expectedName}).`;
+      const sc = result.structuredContent as {
+        codes: Array<{ id: string; name: string }>;
+        code_count: number;
+        effectiveQuery: string;
+        notice: string;
+      };
+      expect(sc.codes.map((c) => c.id)).toEqual(expectedIds);
+      expect(sc.code_count).toBe(expectedIds.length);
+      expect(sc.effectiveQuery).toBe(query);
+      expect(sc.notice).toBe(expectedNotice);
+      expect(textOf(result)).toContain(`| ${expectedId} | ${expectedName} |`);
+      expect(renderedOf(result)).toContain(expectedNotice);
+    },
+  );
+
+  it('matches aliases after trimming and folding (e.g. "  south\\u00A0korea  ")', async () => {
+    serveArea();
+
+    const result = await runToolContract(oecdGetDimensionValues, {
+      flow_ref: FLOW_REF,
+      dimension_id: 'REF_AREA',
+      query: '  south\u00A0korea  ',
+    });
+
+    expect(result.structuredContent).toMatchObject({
+      codes: [{ id: 'KOR', name: 'Korea' }],
+      effectiveQuery: 'south\u00A0korea',
+      notice: '"south\u00A0korea" matched as KOR (Korea).',
+    });
+  });
+
+  it('does not emit an alias notice for USA (direct code match) or Turkiye (#80 folding)', async () => {
+    serveArea();
+
+    const usa = await runToolContract(oecdGetDimensionValues, {
+      flow_ref: FLOW_REF,
+      dimension_id: 'REF_AREA',
+      query: 'USA',
+    });
+    expect(
+      (usa.structuredContent as { codes: Array<{ id: string }> }).codes.map((c) => c.id),
+    ).toEqual(['USA', 'OECDXUSAJPNEA17']);
+    expect(usa.structuredContent).not.toHaveProperty('notice');
+
+    const turkiye = await runToolContract(oecdGetDimensionValues, {
+      flow_ref: FLOW_REF,
+      dimension_id: 'REF_AREA',
+      query: 'Turkiye',
+    });
+    expect(turkiye.structuredContent).toMatchObject({
+      codes: [{ id: 'TUR', name: 'Türkiye' }],
+    });
+    expect(turkiye.structuredContent).not.toHaveProperty('notice');
+  });
+
+  it('combines the alias notice with pagination when America is paged with a small limit', async () => {
+    serveArea();
+
+    const result = await runToolContract(oecdGetDimensionValues, {
+      flow_ref: FLOW_REF,
+      dimension_id: 'REF_AREA',
+      query: 'America',
+      limit: 2,
+    });
+
+    expect(result.structuredContent).toMatchObject({
+      code_count: 2,
+      totalCount: 4,
+      codes: [
+        { id: 'USA', name: 'United States' },
+        { id: 'OECDA', name: 'OECD America' },
+      ],
+      notice:
+        '"America" matched as USA (United States). Showing codes 1–2 of 4. Advance offset to 2 for the next page.',
+    });
+    expect(renderedOf(result)).toContain('"America" matched as USA (United States).');
+    expect(renderedOf(result)).toContain('Showing codes 1–2 of 4.');
+  });
+
+  it('skips the alias with no alias notice when available_only excludes the target code', async () => {
+    serveArea(json(availabilityOf({ REF_AREA: ['KOR', 'USA', 'FRA'], FREQ: ['M'] }, 10)));
+
+    const result = await runToolContract(oecdGetDimensionValues, {
+      flow_ref: FLOW_REF,
+      dimension_id: 'REF_AREA',
+      available_only: true,
+      query: 'North Korea',
+    });
+
+    expect(result.structuredContent).toMatchObject({
+      available_only: true,
+      code_count: 0,
+      codes: [],
+      notice:
+        'No code in REF_AREA matches "North Korea". Try a shorter term, or omit query to page the full 3-code list.',
+    });
+    expect((result.structuredContent as { notice: string }).notice).not.toContain('matched as');
+  });
+
+  it('skips the alias with no alias notice when parent excludes the target code', async () => {
+    serveArea();
+
+    const result = await runToolContract(oecdGetDimensionValues, {
+      flow_ref: FLOW_REF,
+      dimension_id: 'REF_AREA',
+      parent: 'FRA',
+      query: 'South Korea',
+    });
+
+    expect(result.structuredContent).toMatchObject({
+      code_count: 0,
+      codes: [],
+      notice:
+        'No code in REF_AREA with parent "FRA" matches "South Korea". Try a shorter term, or omit query to page all 2 codes under "FRA".',
+    });
+    expect((result.structuredContent as { notice: string }).notice).not.toContain('matched as');
+  });
+
+  it('skips the alias on a non-area dimension whose codelist lacks the target code', async () => {
+    serveArea();
+
+    const result = await runToolContract(oecdGetDimensionValues, {
+      flow_ref: FLOW_REF,
+      dimension_id: 'FREQ',
+      query: 'UK',
+    });
+
+    expect(result.structuredContent).toMatchObject({
+      code_count: 0,
+      codes: [],
+      notice:
+        'No code in FREQ matches "UK". Try a shorter term, or omit query to page the full 3-code list.',
+    });
+    expect((result.structuredContent as { notice: string }).notice).not.toContain('matched as');
+  });
+
+  it.each(['South Korean', 'Korea South', 'North America'])(
+    'does not trigger an alias for partial or embedded query %j',
+    async (query) => {
+      serveArea();
+
+      const result = await runToolContract(oecdGetDimensionValues, {
+        flow_ref: FLOW_REF,
+        dimension_id: 'REF_AREA',
+        query,
+      });
+
+      const notice = (result.structuredContent as { notice?: string }).notice;
+      expect(notice ?? '').not.toContain('matched as');
+      expect(
+        (result.structuredContent as { codes: Array<{ id: string }> }).codes.map((c) => c.id),
+      ).not.toContain('KOR');
+      expect(
+        (result.structuredContent as { codes: Array<{ id: string }> }).codes.map((c) => c.id),
+      ).not.toContain('USA');
+    },
+  );
+});
+
+describe('oecdGetDimensionValues trimming, case-insensitive dimension_id (#83), and invalid_flow_ref (#87)', () => {
+  let fake: ScriptedFetch | undefined;
+
+  function serveArea(availability?: ScriptedAnswer): ScriptedFetch {
+    fake = installScriptedFetch((url) => {
+      if (url.includes('/availableconstraint/')) {
+        if (!availability) throw new Error(`Unexpected availability request: ${url}`);
+        return availability;
+      }
+      if (url.includes('/codelist/OECD/CL_AREA/')) return json(AREA_CODELIST_RESPONSE);
+      if (url.includes('/codelist/')) return json(CODELIST_RESPONSE);
+      return json(AREA_DSD_RESPONSE);
+    });
+    return fake;
+  }
+
+  beforeEach(() => {
+    vi.restoreAllMocks();
+    process.env.OECD_BASE_URL = FAKE_BASE;
+    process.env.OECD_TIMEOUT_MS = '5000';
+    initStructureService();
+  });
+
+  afterEach(() => {
+    const installed = fake;
+    fake = undefined;
+    installed?.restore();
+  });
+
+  it('trims flow_ref ends and around comma, trims and case-folds dimension_id, and trims key and periods', async () => {
+    const http = serveArea(
+      json(
+        availabilityOf({ REF_AREA: ['TUR', 'FRA'], FREQ: ['M'] }, 42, {
+          start: '2024-01-01',
+          end: '2024-12-31',
+        }),
+      ),
+    );
+
+    const result = await runToolContract(oecdGetDimensionValues, {
+      flow_ref: '  OECD.SDD.NAD , DSD_NAAG@DF_NAAG_I  ',
+      dimension_id: ' ref_area ',
+      key: ' .M ',
+      start_period: ' 2024-06 ',
+      end_period: ' 2024-12 ',
+      query: 'turkiye',
+    });
+
+    expect(http.requests.map((r) => r.url)).toEqual(
+      expect.arrayContaining([
+        REFERENCE_URL,
+        `${FAKE_BASE}/codelist/OECD/CL_AREA/1.1`,
+        `${availabilityUrl('.M')}&startPeriod=2024-06&endPeriod=2024-12`,
+      ]),
+    );
+    expect(result.structuredContent).toEqual({
+      flow_ref: FLOW_REF,
+      dimension_id: 'REF_AREA',
+      codes: [{ id: 'TUR', name: 'Türkiye' }],
+      code_count: 1,
+      available_only: true,
+      query_start_period: '2024-06',
+      query_end_period: '2024-12',
+      time_range: { start: '2024-01-01', end: '2024-12-31' },
+      observation_count: 42,
+      effectiveQuery: 'turkiye',
+      source: 'OECD',
+    });
+    const text = textOf(result);
+    expect(text).toContain(`**Dimension: REF_AREA** (flow: ${FLOW_REF})`);
+    expect(text).toContain('Period: 2024-06 to 2024-12');
+  });
+
+  it('uses OECD canonical dimension_id spelling in parent-miss and query-miss notices', async () => {
+    serveArea();
+
+    const queryMiss = await runToolContract(oecdGetDimensionValues, {
+      flow_ref: FLOW_REF,
+      dimension_id: ' ref_area ',
+      query: 'zzz-nothing',
+    });
+    expect(queryMiss.structuredContent).toMatchObject({
+      dimension_id: 'REF_AREA',
+      notice: expect.stringContaining('No code in REF_AREA matches "zzz-nothing".'),
+    });
+
+    const parentMiss = await runToolContract(oecdGetDimensionValues, {
+      flow_ref: FLOW_REF,
+      dimension_id: 'ref_area',
+      parent: 'fra',
+    });
+    expect(parentMiss.structuredContent).toMatchObject({
+      dimension_id: 'REF_AREA',
+      notice: expect.stringContaining('No code in REF_AREA has parent "fra" — found parent "FRA"'),
+    });
+  });
+
+  it('matches the time dimension case-insensitively with trimming and reports OECD canonical spelling', async () => {
+    serveArea();
+
+    const error = await toolWireError(oecdGetDimensionValues, {
+      flow_ref: ` ${FLOW_REF} `,
+      dimension_id: ' time_period ',
+    });
+
+    expect(error).toMatchObject({
+      code: JsonRpcErrorCode.NotFound,
+      data: { reason: 'dimension_not_found' },
+    });
+    expect(error.message).toContain(
+      `TIME_PERIOD is the time dimension of ${FLOW_REF} and has no codelist; pass available_only: true with any other dimension for its time_range`,
+    );
+  });
+
+  it('treats whitespace-only key and period bounds as blank (no availability read)', async () => {
+    const http = serveArea();
+
+    const result = await runToolContract(oecdGetDimensionValues, {
+      flow_ref: FLOW_REF,
+      dimension_id: 'freq',
+      key: '   ',
+      start_period: '   ',
+      end_period: '  ',
+    });
+
+    expect(http.requestsTo('/availableconstraint/')).toHaveLength(0);
+    expect(result.structuredContent).toMatchObject({
+      dimension_id: 'FREQ',
+      available_only: false,
+      code_count: 3,
+    });
+  });
+
+  it.each(['   ', 'OECD.SDD.NAD, DSD_NAAG @ DF_NAAG_I', 'OECD.SDD.NAD, DSD NAAG@DF_NAAG_I'])(
+    'still rejects whitespace-only or internally spaced flow_ref %j before any request',
+    async (badRef) => {
+      const http = serveArea();
+
+      const error = await toolWireError(oecdGetDimensionValues, {
+        flow_ref: badRef,
+        dimension_id: 'FREQ',
+      });
+
+      expect(http.requests).toHaveLength(0);
+      expect(error).toMatchObject({
+        code: JsonRpcErrorCode.ValidationError,
+        data: { reason: 'invalid_flow_ref' },
+      });
+    },
+  );
+
+  it('still rejects whitespace-only dimension_id as dimension_not_found', async () => {
+    serveArea();
+
+    const error = await toolWireError(oecdGetDimensionValues, {
+      flow_ref: FLOW_REF,
+      dimension_id: '   ',
+    });
+
+    expect(error).toMatchObject({
+      code: JsonRpcErrorCode.NotFound,
+      data: { reason: 'dimension_not_found' },
+    });
+  });
+
+  it('still rejects an internally spaced key after trimming as invalid_key', async () => {
+    const http = serveArea();
+
+    const error = await toolWireError(oecdGetDimensionValues, {
+      flow_ref: FLOW_REF,
+      dimension_id: 'FREQ',
+      key: ' Q A ',
+    });
+
+    expect(http.requests).toHaveLength(0);
+    expect(error).toMatchObject({
+      code: JsonRpcErrorCode.ValidationError,
+      data: { reason: 'invalid_key' },
+    });
+  });
+
+  it('carries the pinned invalid_flow_ref recovery hint mentioning ID search (#87)', () => {
+    expect(declaredRecovery(oecdGetDimensionValues, 'invalid_flow_ref')).toBe(
+      'Obtain valid flow_ref values from oecd_search_datasets — search by the dataflow ID if you only lack the agency — and pass one unchanged, e.g. "OECD.SDD.NAD,DSD_NAAG@DF_NAAG_I".',
+    );
   });
 });

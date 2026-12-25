@@ -1068,12 +1068,18 @@ describe('OecdDataService.fetchData — upstream failures', () => {
     respondOnce('Could not find Dataflow and/or DSD related with this data request', {
       status: 404,
     });
+    http.route({
+      match: `${BASE}/dataflow/OECD.SDD.NAD/DSD_NAAG@DF_NAAG_I`,
+      once: true,
+      respond: () => new Response('Not Found', { status: 404 }),
+    });
 
     const error = await service()
       .fetchData(budget(), FLOW_REF, 'A.USA..')
       .catch((e: Error) => e);
 
-    expect(http.calls).toHaveLength(1);
+    // One data request plus one unretried delegation lookup on the configured root.
+    expect(http.calls).toHaveLength(2);
     expect(error).toMatchObject({ code: JsonRpcErrorCode.NotFound });
   });
 
@@ -1912,5 +1918,389 @@ describe('OecdDataService.fetchData — delegated service roots', () => {
         message: `Failed to fetch OECD data for ${FLOW_REF}`,
       });
     });
+  });
+});
+
+// ── #74, #77, #78: empty observations, text values, SOURCE collisions ─────────
+
+describe('OecdDataService.fetchData — #74 omitted observations & malformed structure', () => {
+  const LFS_FLOW = 'OECD.SDD.TPS,DSD_LFS@DF_IALFS_UNE_M';
+
+  /** Mirrors the live 200 DF_IALFS_UNE_M response when a key has no observations. */
+  const NO_OBSERVATIONS_RESPONSE = {
+    meta: {
+      schema:
+        'https://raw.githubusercontent.com/sdmx-twg/sdmx-json/master/data-message/tools/schemas/2.0.0/sdmx-json-data-schema.json',
+    },
+    data: {
+      dataSets: [
+        {
+          structure: 0,
+          action: 'Information',
+          links: [
+            {
+              rel: 'datastructure',
+              urn: 'urn:sdmx:org.sdmx.infomodel.datastructure.DataStructure=OECD.SDD.TPS:DSD_LFS(1.0)',
+            },
+          ],
+          attributes: [],
+          dimensionGroupAttributes: { '~:0:~:~:~:~:~:~:~:~': [8] },
+        },
+      ],
+      structures: [
+        {
+          links: [
+            {
+              rel: 'datastructure',
+              urn: 'urn:sdmx:org.sdmx.infomodel.datastructure.Dataflow=OECD.SDD.TPS:DSD_LFS@DF_IALFS_UNE_M(1.0)',
+            },
+          ],
+          dimensions: {
+            dataSet: [],
+            series: [],
+            observation: [
+              { id: 'REF_AREA', keyPosition: 0, values: null },
+              {
+                id: 'MEASURE',
+                keyPosition: 1,
+                values: [{ id: 'UNE_LF_M', name: 'Monthly unemployment rate' }],
+              },
+              { id: 'TIME_PERIOD', keyPosition: 2, values: null },
+            ],
+          },
+          attributes: { dataSet: [], dimensionGroup: [], series: [], observation: [] },
+        },
+      ],
+    },
+    errors: [],
+  };
+
+  it('decodes a valid SDMX-JSON 200 dataSet omitting observations as zero rows with resolved version', async () => {
+    http.route({
+      match: `${BASE}/data/OECD.SDD.TPS,DSD_LFS%40DF_IALFS_UNE_M/CHN.UNE_LF_M.?dimensionAtObservation=AllDimensions`,
+      respond: () => new Response(JSON.stringify(NO_OBSERVATIONS_RESPONSE)),
+    });
+
+    const result = await service().fetchData(budget(), LFS_FLOW, 'CHN.UNE_LF_M.');
+
+    expect(result.rowCount).toBe(0);
+    expect(result.rows).toEqual([]);
+    expect(result.version).toBe('1.0');
+    expect(result.source).toBe('OECD');
+    expect(http.calls).toHaveLength(1);
+  });
+
+  it.each([null, [], 'bad', 42])(
+    'rejects a present non-object observations value (%j) as SerializationError without retrying',
+    async (observations) => {
+      respondOnce(
+        JSON.stringify({
+          data: {
+            dataSets: [{ observations }],
+            structures: [{ dimensions: { observation: [] } }],
+          },
+        }),
+      );
+
+      await expect(service().fetchData(budget(), FLOW_REF, 'A.USA..')).rejects.toMatchObject({
+        code: JsonRpcErrorCode.SerializationError,
+      });
+      expect(http.calls).toHaveLength(1);
+    },
+  );
+
+  it.each([undefined, null, [], 'bad'])(
+    'rejects a missing or non-object structures[0].dimensions (%j) as SerializationError',
+    async (dimensions) => {
+      respondOnce(
+        JSON.stringify({
+          data: {
+            dataSets: [{}],
+            structures: [dimensions === undefined ? {} : { dimensions }],
+          },
+        }),
+      );
+
+      await expect(service().fetchData(budget(), FLOW_REF, 'A.USA..')).rejects.toMatchObject({
+        code: JsonRpcErrorCode.SerializationError,
+      });
+      expect(http.calls).toHaveLength(1);
+    },
+  );
+});
+
+describe('OecdDataService.fetchData — #77 text observations (value_text)', () => {
+  const MIXED_TEXT_RESPONSE = {
+    data: {
+      dataSets: [
+        {
+          observations: {
+            '0:0': ['Yes', 0],
+            '0:1': ['', 0],
+            '0:2': ['<ul><li><a href=https://example.org target=_blank>Act</a></li></ul>', 0],
+            '0:3': ['3', 0],
+            '0:4': [null, 0],
+            '0:5': [2.5, 0],
+          },
+        },
+      ],
+      structures: [
+        {
+          dimensions: {
+            observation: [
+              { id: 'REF_AREA', values: [{ id: 'AUS', name: 'Australia' }] },
+              {
+                id: 'MEASURE',
+                values: [
+                  { id: 'M1', name: 'Text yes' },
+                  { id: 'M2', name: 'Empty text' },
+                  { id: 'M3', name: 'HTML note' },
+                  { id: 'M4', name: 'Numeric-like text' },
+                  { id: 'M5', name: 'Null value' },
+                  { id: 'M6', name: 'Real number' },
+                ],
+              },
+            ],
+          },
+          attributes: {
+            observation: [{ id: 'UNIT_MULT', values: [{ id: '6', name: 'Millions' }] }],
+          },
+        },
+      ],
+    },
+  };
+
+  it('carries string observations verbatim in value_text without scaling and omits value_text on null/numeric rows', async () => {
+    respondOnce(JSON.stringify(MIXED_TEXT_RESPONSE));
+
+    const result = await service().fetchData(budget(), FLOW_REF, 'A.USA..');
+
+    expect(result.columns.slice(0, 4)).toEqual([
+      { name: 'value', type: 'number' },
+      { name: 'value_scale', type: 'number' },
+      { name: 'value_text', type: 'string' },
+      { name: 'source', synthetic: true, type: 'string' },
+    ]);
+
+    const byCode = new Map(result.rows.map((r) => [r.MEASURE_code, r]));
+    expect(byCode.get('M1')).toMatchObject({
+      value: null,
+      value_scale: 1_000_000,
+      value_text: 'Yes',
+    });
+    expect(byCode.get('M2')).toMatchObject({
+      value: null,
+      value_scale: 1_000_000,
+      value_text: '',
+    });
+    expect(byCode.get('M3')).toMatchObject({
+      value: null,
+      value_scale: 1_000_000,
+      value_text: '<ul><li><a href=https://example.org target=_blank>Act</a></li></ul>',
+    });
+    // Number-like string stays verbatim in value_text and is never scaled by UNIT_MULT.
+    expect(byCode.get('M4')).toMatchObject({
+      value: null,
+      value_scale: 1_000_000,
+      value_text: '3',
+    });
+    // Null and numeric rows omit value_text completely.
+    const nullRow = byCode.get('M5');
+    expect(nullRow?.value).toBeNull();
+    expect(nullRow?.value_scale).toBe(1_000_000);
+    expect(Object.hasOwn(nullRow ?? {}, 'value_text')).toBe(false);
+
+    const numRow = byCode.get('M6');
+    expect(numRow?.value).toBe(2_500_000);
+    expect(numRow?.value_scale).toBe(1_000_000);
+    expect(Object.hasOwn(numRow ?? {}, 'value_text')).toBe(false);
+  });
+
+  it('omits value_text column when a result contains only numeric and null observations', async () => {
+    respondOnce(
+      JSON.stringify({
+        data: {
+          dataSets: [{ observations: { '0:0': [1.5], '0:1': [null] } }],
+          structures: [
+            {
+              dimensions: {
+                observation: [
+                  { id: 'REF_AREA', values: [{ id: 'USA', name: 'United States' }] },
+                  { id: 'TIME_PERIOD', values: [{ id: '2020' }, { id: '2021' }] },
+                ],
+              },
+            },
+          ],
+        },
+      }),
+    );
+
+    const result = await service().fetchData(budget(), FLOW_REF, 'A.USA..');
+
+    expect(result.columns.map((c) => c.name)).not.toContain('value_text');
+    for (const row of result.rows) {
+      expect(Object.hasOwn(row, 'value_text')).toBe(false);
+    }
+  });
+});
+
+describe('OecdDataService.fetchData — #78 SOURCE component collision', () => {
+  it('omits synthetic source column when a populated SOURCE attribute exists', async () => {
+    respondOnce(
+      JSON.stringify({
+        data: {
+          dataSets: [{ observations: { '0:0': [260, 0], '1:0': [0.2, 1] } }],
+          structures: [
+            {
+              dimensions: {
+                observation: [
+                  {
+                    id: 'REF_AREA',
+                    values: [
+                      { id: 'AUS', name: 'Australia' },
+                      { id: 'FRA', name: 'France' },
+                    ],
+                  },
+                  { id: 'TIME_PERIOD', values: [{ id: '2022' }] },
+                ],
+              },
+              attributes: {
+                observation: [
+                  {
+                    id: 'SOURCE',
+                    values: [
+                      { id: 'UNSD', name: 'UNSD' },
+                      { id: 'OECD', name: 'OECD' },
+                    ],
+                  },
+                ],
+              },
+            },
+          ],
+        },
+      }),
+    );
+
+    const result = await service().fetchData(budget(), FLOW_REF, 'A.USA..');
+
+    expect(result.source).toBe('OECD');
+    expect(result.columns.map((c) => c.name)).not.toContain('source');
+    expect(result.columns.map((c) => c.name)).toEqual([
+      'value',
+      'value_scale',
+      'REF_AREA',
+      'REF_AREA_code',
+      'TIME_PERIOD',
+      'SOURCE',
+      'SOURCE_code',
+    ]);
+    expect(Object.hasOwn(result.rows[0] ?? {}, 'source')).toBe(false);
+    expect(result.rows[0]).toMatchObject({ SOURCE: 'UNSD', SOURCE_code: 'UNSD' });
+    expect(result.rows[1]).toMatchObject({ SOURCE: 'OECD', SOURCE_code: 'OECD' });
+  });
+
+  it('omits synthetic source column when a SOURCE dimension exists (DF_INBOUND shape)', async () => {
+    respondOnce(
+      JSON.stringify({
+        data: {
+          dataSets: [{ observations: { '0:0:0': [12], '0:1:0': [34] } }],
+          structures: [
+            {
+              dimensions: {
+                observation: [
+                  { id: 'REF_AREA', values: [{ id: 'FRA', name: 'France' }] },
+                  {
+                    id: 'SOURCE',
+                    values: [
+                      { id: 'SURV', name: 'Border survey' },
+                      { id: 'ADMIN', name: 'Administrative register' },
+                    ],
+                  },
+                  { id: 'TIME_PERIOD', values: [{ id: '2023' }] },
+                ],
+              },
+            },
+          ],
+        },
+      }),
+    );
+
+    const result = await service().fetchData(budget(), FLOW_REF, 'A.USA..');
+
+    expect(result.source).toBe('OECD');
+    expect(result.columns.map((c) => c.name)).not.toContain('source');
+    expect(result.columns.map((c) => c.name)).toContain('SOURCE');
+    expect(result.columns.map((c) => c.name)).toContain('SOURCE_code');
+    expect(Object.hasOwn(result.rows[0] ?? {}, 'source')).toBe(false);
+    expect(result.rows.map((r) => r.SOURCE)).toEqual(['Administrative register', 'Border survey']);
+  });
+
+  it('preserves a colliding lowercase source component without marking it synthetic', async () => {
+    respondOnce(
+      JSON.stringify({
+        data: {
+          dataSets: [{ observations: { '0:0': [5, 0], '0:1': [6, 1] } }],
+          structures: [
+            {
+              dimensions: {
+                observation: [
+                  { id: 'REF_AREA', values: [{ id: 'USA', name: 'United States' }] },
+                  { id: 'TIME_PERIOD', values: [{ id: '2021' }, { id: '2022' }] },
+                ],
+              },
+              attributes: {
+                observation: [
+                  {
+                    id: 'source',
+                    values: [
+                      { id: 'UNSD', name: 'UNSD' },
+                      { id: 'IMF', name: 'IMF' },
+                    ],
+                  },
+                ],
+              },
+            },
+          ],
+        },
+      }),
+    );
+
+    const result = await service().fetchData(budget(), FLOW_REF, 'A.USA..');
+    const sourceCols = result.columns.filter((c) => c.name.toLowerCase() === 'source');
+
+    expect(sourceCols).toHaveLength(1);
+    expect(sourceCols[0]?.synthetic).toBeUndefined();
+    expect(result.rows.map((r) => r.source)).toEqual(['UNSD', 'IMF']);
+    expect(result.rows.map((r) => r.source_code)).toEqual(['UNSD', 'IMF']);
+    expect(result.source).toBe('OECD');
+  });
+
+  it('keeps synthetic source when an unpopulated SOURCE attribute emits no column', async () => {
+    respondOnce(
+      JSON.stringify({
+        data: {
+          dataSets: [{ observations: { '0:0': [9, null] } }],
+          structures: [
+            {
+              dimensions: {
+                observation: [
+                  { id: 'REF_AREA', values: [{ id: 'USA', name: 'United States' }] },
+                  { id: 'TIME_PERIOD', values: [{ id: '2022' }] },
+                ],
+              },
+              attributes: {
+                observation: [{ id: 'SOURCE', values: [] }],
+              },
+            },
+          ],
+        },
+      }),
+    );
+
+    const result = await service().fetchData(budget(), FLOW_REF, 'A.USA..');
+
+    expect(result.columns.map((c) => c.name)).toContain('source');
+    expect(result.columns.map((c) => c.name)).not.toContain('SOURCE');
+    expect(result.rows[0]?.source).toBe('OECD');
   });
 });

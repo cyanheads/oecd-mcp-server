@@ -1,17 +1,13 @@
 /**
- * @fileoverview oecd_query_dataset — fetch observations from an OECD dataflow, staging a result too large for the inline preview on DataCanvas.
+ * @fileoverview oecd_query_dataset — fetch observations from an OECD dataflow, staging results on DataCanvas on overflow or when requested via `stage: true`.
  * @module mcp-server/tools/definitions/query-dataset.tool
  */
 
 import { tool, z } from '@cyanheads/mcp-ts-core';
-import {
-  CanvasIdSchema,
-  type CanvasInstance,
-  type ColumnSchema,
-} from '@cyanheads/mcp-ts-core/canvas';
+import type { CanvasInstance, ColumnSchema } from '@cyanheads/mcp-ts-core/canvas';
 import { JsonRpcErrorCode, McpError } from '@cyanheads/mcp-ts-core/errors';
 import { escapeMarkdownInline, idGenerator } from '@cyanheads/mcp-ts-core/utils';
-import { getCanvas } from '@/services/canvas-accessor/canvas-accessor.js';
+import { getCanvas, trimmedCanvasIdSchema } from '@/services/canvas-accessor/canvas-accessor.js';
 import {
   getDataService,
   invalidQueryText,
@@ -33,6 +29,7 @@ import {
 } from '@/services/oecd-structure/availability.js';
 import { dataflowVersionInput } from '@/services/oecd-structure/dataflow-version.js';
 import {
+  formatFlowRef,
   getStructureService,
   isDataflowNotFound,
   type OecdStructureService,
@@ -97,8 +94,10 @@ function inlineRowCount(rows: readonly OutputRow[], constantColumns: ConstantCol
  * Constancy is a property of the whole result, never of a preview slice, so a
  * spilled preview never asserts one value for a table that holds several. A
  * component missing from some rows, or carrying one label under two codes,
- * varies. Per-row `source` leaves the rows as well, since the top-level
- * `source` already carries it; `value` and `value_scale` always stay.
+ * varies. The server's synthetic `source` column leaves the rows as well, since
+ * the top-level `source` already carries it (a colliding OECD component named
+ * `source` is not synthetic and is preserved like any other component); `value`,
+ * `value_scale`, and `value_text` always stay.
  */
 function hoistConstantColumns(result: OecdDataResult): {
   constantColumns: ConstantColumns;
@@ -106,11 +105,15 @@ function hoistConstantColumns(result: OecdDataResult): {
 } {
   const codeColumns = new Set(result.columns.flatMap((c) => c.codeColumn ?? []));
   const constantColumns: ConstantColumns = {};
-  const hoisted = new Set(['source']);
+  const hoisted = new Set<string>();
   const [first] = result.rows;
 
-  for (const { codeColumn, name } of result.columns) {
-    if (name === 'value' || name === 'value_scale' || name === 'source') continue;
+  for (const { codeColumn, name, synthetic } of result.columns) {
+    if (synthetic) {
+      hoisted.add(name);
+      continue;
+    }
+    if (name === 'value' || name === 'value_scale' || name === 'value_text') continue;
     if (codeColumns.has(name)) continue;
     const label = first?.[name];
     const code = codeColumn ? first?.[codeColumn] : label;
@@ -195,7 +198,7 @@ const DecodedRowSchema = z
   .object({})
   .passthrough()
   .describe(
-    'Decoded observation row: "value" — the observation already multiplied by "value_scale", the power of ten from UNIT_MULT (1 when the dataflow declares no multiplier; divide value by it for the figure as OECD published it) — plus one key per dimension and attribute that varies across the result (e.g. REF_AREA, TIME_PERIOD, OBS_STATUS), holding its human-readable label, with "<ID>_code" beside each coded one (REF_AREA: "Germany", REF_AREA_code: "DEU"). TIME_PERIOD and uncoded attributes carry no _code key, since their value is the code. An attribute with no value on this row is omitted. Components holding one value on every row are in constant_columns instead.',
+    'Decoded observation row: "value" — the numeric observation already multiplied by "value_scale", the power of ten from UNIT_MULT (1 when the dataflow declares no multiplier; divide value by it for the figure as OECD published it; null when the observation carries no numeric value) — optional "value_text" carrying string observations verbatim (never scaled by UNIT_MULT; omitted on numeric and null observations), plus one key per dimension and attribute that varies across the result (e.g. REF_AREA, TIME_PERIOD, OBS_STATUS), holding its human-readable label, with "<ID>_code" beside each coded one (REF_AREA: "Germany", REF_AREA_code: "DEU"). TIME_PERIOD and uncoded attributes carry no _code key, since their value is the code. An attribute with no value on this row is omitted. Components holding one value on every row are in constant_columns instead.',
   );
 
 /** Words that only appear in OECD's period-format rejections, never its key-arity ones. */
@@ -326,7 +329,7 @@ function causeOf(
 
 export const oecdQueryDataset = tool('oecd_query_dataset', {
   description:
-    'Fetch observations from an OECD dataflow filtered by a dimension key, optional time range, and optional last_n_observations. Returns one row per observation, sorted by dimension code and then period, carrying the dimensions and attributes that vary — each label with its SDMX code beside it as <ID>_code — and values already scaled by the unit multiplier; the components holding one value across the whole result come back once, in constant_columns. Large multi-country time-series spill to a DataCanvas table holding every column, codes included, returning a preview head of up to 25 rows — inspect columns with oecd_dataframe_describe, then query the full table with SQL using oecd_dataframe_query; without DataCanvas every row comes back inline on both surfaces. Call oecd_get_dataset_info first to learn the dimension order for constructing the key.',
+    'Fetch observations from an OECD dataflow filtered by a dimension key, optional time range, and optional last_n_observations. Returns one row per observation, sorted by dimension code and then period, carrying the dimensions and attributes that vary — each label with its SDMX code beside it as <ID>_code — with numeric values scaled by the unit multiplier and text observations verbatim in value_text; the components holding one value across the whole result come back once, in constant_columns. Large results spill automatically to a DataCanvas table holding every column, codes included, and passing stage: true stages a result of any size for SQL joins or aggregation — inspect columns with oecd_dataframe_describe, then query the full table with SQL using oecd_dataframe_query; without DataCanvas every row comes back inline on both surfaces. Call oecd_get_dataset_info first to learn the dimension order for constructing the key.',
   annotations: {
     readOnlyHint: true,
     idempotentHint: true,
@@ -360,9 +363,17 @@ export const oecdQueryDataset = tool('oecd_query_dataset', {
       LAST_N_LIMIT,
       'Return only the most recent N observations per series (SDMX lastNObservations). OECD applies lastNObservations to each series before start_period / end_period, so setting end_period before a series’s latest N periods excludes those observations. Omit end_period when asking for the latest N observations.',
     ),
-    canvas_id: CanvasIdSchema.optional().describe(
-      'Canvas ID from a prior oecd_query_dataset call — exactly 10 characters of letters, digits, hyphens, and underscores — to stage this result alongside that one if it spills; a result that fits inline comes back inline and leaves that canvas unchanged. Omit to let the server mint a canvas if this result needs one; a canvas_id comes back only when the result was large enough to spill.',
-    ),
+    canvas_id: trimmedCanvasIdSchema
+      .optional()
+      .describe(
+        'Canvas ID from a prior oecd_query_dataset call — exactly 10 characters of letters, digits, hyphens, and underscores — to stage this result alongside that one when stage is true or the result spills; without stage: true, a result that fits inline comes back inline and leaves that canvas unchanged. Omit to let the server mint a canvas when staging; a canvas_id comes back only when the result was staged.',
+      ),
+    stage: z
+      .boolean()
+      .default(false)
+      .describe(
+        'When true and DataCanvas is enabled, stage the complete decoded result on DataCanvas regardless of size — reusing canvas_id if passed or minting a new one — so small results can be joined or queried with SQL via oecd_dataframe_query. When false or omitted, only results exceeding the inline size threshold spill to DataCanvas.',
+      ),
   }),
   output: z.object({
     rows: z
@@ -407,7 +418,7 @@ export const oecdQueryDataset = tool('oecd_query_dataset', {
       .string()
       .optional()
       .describe(
-        'Canvas handle for the staged result. Present only when DataCanvas is configured and the result exceeded the inline threshold; absent when DataCanvas is off, and absent when it is on but the result fit inline. Pass to oecd_dataframe_query or oecd_dataframe_describe.',
+        'Canvas handle for the staged result. Present when DataCanvas is configured and the result was staged (either via stage: true or by spilling past the inline threshold); absent when DataCanvas is off, and absent when it is on and an unstaged result fit inline. Pass to oecd_dataframe_query or oecd_dataframe_describe.',
       ),
     table_name: z
       .string()
@@ -419,7 +430,7 @@ export const oecdQueryDataset = tool('oecd_query_dataset', {
       .boolean()
       .optional()
       .describe(
-        'True when rows is a preview head of up to 25 rows and the full result was staged on DataCanvas; omitted entirely (never false) when rows holds the complete result. Use oecd_dataframe_query with the canvas_id for analytics over the full set.',
+        'True when rows is a preview head of up to 25 rows and the full result was staged on DataCanvas; omitted entirely (never false) when rows holds the complete result (including a small result staged with stage: true). Use oecd_dataframe_query with the canvas_id for analytics over the full set.',
       ),
     source: z.literal('OECD').describe('Data source attribution — always "OECD".'),
   }),
@@ -428,7 +439,7 @@ export const oecdQueryDataset = tool('oecd_query_dataset', {
       .string()
       .optional()
       .describe(
-        'Reports any applied latest-N reduction, dot-only key arity mismatch, requested codes absent from the observations, and how to query the full result after it spills.',
+        'Reports any applied latest-N reduction, dot-only key arity mismatch, requested codes absent from the observations, how to query a staged result on DataCanvas, or that staging was skipped because DataCanvas is disabled.',
       ),
   },
   errors: [
@@ -437,7 +448,7 @@ export const oecdQueryDataset = tool('oecd_query_dataset', {
       code: JsonRpcErrorCode.ValidationError,
       when: 'The flow_ref parameter matches neither the {agencyID},{dsd_id}@{df_id} nor the {agencyID},{df_id} format.',
       recovery:
-        'Obtain valid flow_ref values from oecd_search_datasets and pass one unchanged, e.g. "OECD.SDD.NAD,DSD_NAAG@DF_NAAG_I".',
+        'Obtain valid flow_ref values from oecd_search_datasets — search by the dataflow ID if you only lack the agency — and pass one unchanged, e.g. "OECD.SDD.NAD,DSD_NAAG@DF_NAAG_I".',
     },
     {
       reason: 'dataflow_not_found',
@@ -488,7 +499,7 @@ export const oecdQueryDataset = tool('oecd_query_dataset', {
       code: JsonRpcErrorCode.NotFound,
       when: 'The canvas_id has expired or was never created. It is checked before anything is fetched from OECD.',
       recovery:
-        'Check the canvas_id was copied exactly, or retry without it; a result that spills comes back with a fresh canvas_id. An expired canvas takes its tables with it, so re-run the queries that staged them, passing the new canvas_id.',
+        'Check the canvas_id was copied exactly, or retry without it; a staged result (via stage: true or a spill) comes back with a fresh canvas_id. An expired canvas takes its tables with it, so re-run the queries that staged them, passing the new canvas_id.',
     },
     {
       reason: 'upstream_timeout',
@@ -541,11 +552,13 @@ export const oecdQueryDataset = tool('oecd_query_dataset', {
         `flow_ref "${input.flow_ref}" is not in the expected {agencyID},{dsd_id}@{df_id} or {agencyID},{df_id} format`,
       );
     }
+    const flowRef = formatFlowRef(parts);
+    const trimmedKey = input.key.trim();
 
-    if (!SDMX_KEY_SAFE.test(input.key)) {
+    if (!SDMX_KEY_SAFE.test(trimmedKey)) {
       throw ctx.fail(
         'invalid_key',
-        `Key "${input.key}" holds a character outside the SDMX key set — letters, digits, ".", "+", "_", "-", and "%"`,
+        `Key "${trimmedKey}" holds a character outside the SDMX key set — letters, digits, ".", "+", "_", "-", and "%"`,
       );
     }
 
@@ -556,8 +569,8 @@ export const oecdQueryDataset = tool('oecd_query_dataset', {
     /**
      * Resolve a caller's canvas before the download, so a stale or mistyped id
      * fails without spending an OECD download. Resolving an existing id mints
-     * nothing, and the instance is reused if the result spills. The re-raise is
-     * what puts this tool's recovery on the wire: the framework's own hint on
+     * nothing, and the instance is reused if the result is staged. The re-raise
+     * is what puts this tool's recovery on the wire: the framework's own hint on
      * the acquire failure would otherwise win, and it points back at this same
      * call. No fallback to a fresh canvas — the caller passed the id to keep
      * tables together for a join.
@@ -583,21 +596,17 @@ export const oecdQueryDataset = tool('oecd_query_dataset', {
     // One budget for key validation, the query, and — when it matches nothing — a capped share for diagnosis.
     const budget = new UpstreamBudget(ctx.signal);
 
-    let normalizedKey = input.key;
+    let normalizedKey = trimmedKey;
     let structure: Awaited<ReturnType<OecdStructureService['fetchQueryStructure']>> | undefined;
-    if (input.version !== undefined || availabilityKey(input.key) !== 'all') {
+    if (input.version !== undefined || availabilityKey(trimmedKey) !== 'all') {
       try {
-        structure = await getStructureService().fetchQueryStructure(
-          budget,
-          input.flow_ref,
-          input.version,
-        );
+        structure = await getStructureService().fetchQueryStructure(budget, flowRef, input.version);
       } catch (err) {
         const e = err as Error;
         if (isDataflowNotFound(e)) {
           throw ctx.fail(
             'dataflow_not_found',
-            input.version === undefined ? `Dataflow not found: ${input.flow_ref}` : e.message,
+            input.version === undefined ? `Dataflow not found: ${flowRef}` : e.message,
             undefined,
             {
               cause: e,
@@ -611,17 +620,17 @@ export const oecdQueryDataset = tool('oecd_query_dataset', {
         throw err;
       }
 
-      const keyCheck = normalizeDimensionKey(input.key, structure.dimensionCount);
+      const keyCheck = normalizeDimensionKey(trimmedKey, structure.dimensionCount);
       if (!keyCheck.ok) {
         if (keyCheck.reason === 'too_short') {
           throw ctx.fail(
             'invalid_key',
-            `Key "${input.key}" has ${keyCheck.segmentCount} ${keyCheck.segmentCount === 1 ? 'segment' : 'segments'}, but ${input.flow_ref} has ${keyCheck.dimensionCount} dimensions — one segment each, empty for a wildcard`,
+            `Key "${trimmedKey}" has ${keyCheck.segmentCount} ${keyCheck.segmentCount === 1 ? 'segment' : 'segments'}, but ${flowRef} has ${keyCheck.dimensionCount} dimensions — one segment each, empty for a wildcard`,
           );
         }
         throw ctx.fail(
           'invalid_key',
-          `Key "${input.key}" has ${keyCheck.segmentCount} segments, but ${input.flow_ref} has ${keyCheck.dimensionCount} dimensions — pass time filters via start_period / end_period instead of an extra key segment`,
+          `Key "${trimmedKey}" has ${keyCheck.segmentCount} segments, but ${flowRef} has ${keyCheck.dimensionCount} dimensions — pass time filters via start_period / end_period instead of an extra key segment`,
         );
       }
       normalizedKey = keyCheck.key;
@@ -634,7 +643,7 @@ export const oecdQueryDataset = tool('oecd_query_dataset', {
     const lastNObservations = lastN?.applied;
 
     ctx.log.info('Querying OECD dataset', {
-      flowRef: input.flow_ref,
+      flowRef,
       key: normalizedKey,
       startPeriod,
       endPeriod,
@@ -645,7 +654,7 @@ export const oecdQueryDataset = tool('oecd_query_dataset', {
     try {
       dataResult = await getDataService().fetchData(
         budget,
-        input.flow_ref,
+        flowRef,
         normalizedKey,
         startPeriod,
         endPeriod,
@@ -658,7 +667,7 @@ export const oecdQueryDataset = tool('oecd_query_dataset', {
     } catch (err) {
       const e = err as Error;
       if (isDataflowNotFound(e)) {
-        throw ctx.fail('dataflow_not_found', `Dataflow not found: ${input.flow_ref}`, undefined, {
+        throw ctx.fail('dataflow_not_found', `Dataflow not found: ${flowRef}`, undefined, {
           cause: e,
         });
       }
@@ -668,7 +677,7 @@ export const oecdQueryDataset = tool('oecd_query_dataset', {
         if (PERIOD_REJECTION.test(rejection)) {
           throw ctx.fail(
             'invalid_period',
-            `OECD rejected the time range for ${input.flow_ref}: ${rejection}`,
+            `OECD rejected the time range for ${flowRef}: ${rejection}`,
             undefined,
             { cause: e },
           );
@@ -690,7 +699,7 @@ export const oecdQueryDataset = tool('oecd_query_dataset', {
         const wait = retryAfter === undefined ? undefined : retryAfterHint(retryAfter);
         throw ctx.fail(
           reason,
-          `OECD throttled the query for ${input.flow_ref}: ${throttle}`,
+          `OECD throttled the query for ${flowRef}: ${throttle}`,
           retryAfter === undefined
             ? undefined
             : {
@@ -713,7 +722,7 @@ export const oecdQueryDataset = tool('oecd_query_dataset', {
       const cause = await emptyResultCause(budget.within(DIAGNOSIS_CAP_MS), {
         dataVersion: dataResult.version,
         endPeriod,
-        flowRef: input.flow_ref,
+        flowRef,
         key: normalizedKey,
         lastNObservations,
         serviceRoot: dataResult.serviceRoot,
@@ -722,7 +731,7 @@ export const oecdQueryDataset = tool('oecd_query_dataset', {
       });
       throw ctx.fail(
         'no_results',
-        `No observations found for key "${normalizedKey}" in ${input.flow_ref}${input.version ? ` edition ${input.version}` : ''}${cause ? `: ${cause}.` : ''}`,
+        `No observations found for key "${normalizedKey}" in ${flowRef}${input.version ? ` edition ${input.version}` : ''}${cause ? `: ${cause}.` : ''}`,
       );
     }
 
@@ -737,13 +746,13 @@ export const oecdQueryDataset = tool('oecd_query_dataset', {
         ? decodedDimensionIds.length
         : undefined);
     if (dimensionCount !== undefined) {
-      const keyNotice = dotOnlyKeyNotice(input.key, dimensionCount);
+      const keyNotice = dotOnlyKeyNotice(trimmedKey, dimensionCount);
       if (keyNotice) notes.push(keyNotice);
     }
     if (structure !== undefined)
       notes.push(...missingCodesNotice(normalizedKey, structure, dataResult));
     const queryEcho = {
-      query_flow_ref: input.flow_ref,
+      query_flow_ref: flowRef,
       ...(dataResult.version === undefined ? {} : { version: dataResult.version }),
       query_key: normalizedKey,
       ...(startPeriod !== undefined && { query_start_period: startPeriod }),
@@ -753,10 +762,10 @@ export const oecdQueryDataset = tool('oecd_query_dataset', {
 
     const { constantColumns, rows } = hoistConstantColumns(dataResult);
 
-    // Only a result that exceeds the inline threshold needs a canvas, so an omitted id mints one only here.
+    // Stage when requested explicitly via stage: true or when the result exceeds the inline threshold.
     if (canvas) {
       const shown = inlineRowCount(rows, constantColumns);
-      if (shown < rows.length) {
+      if (input.stage || shown < rows.length) {
         const instance = callerCanvas ?? (await canvas.acquire(undefined, ctx));
         /**
          * Declare the schema rather than letting the provider sniff it. Attribute
@@ -769,11 +778,11 @@ export const oecdQueryDataset = tool('oecd_query_dataset', {
           type: column.type === 'number' ? 'DOUBLE' : 'VARCHAR',
         }));
         /**
-         * The table takes the decoded rows whole — `source`, every constant, and
-         * every code — so SQL never has to join `constant_columns` back in. The
-         * decision to stage is the threshold's above, over what the caller
-         * receives: a full row serializes differently from a hoisted one, so
-         * `spillover()`'s own drain over the full rows could disagree with it.
+         * The table takes the decoded rows whole — every constant and every code
+         * — so SQL never has to join `constant_columns` back in. The decision to
+         * spill is the threshold's above, over what the caller receives: a full
+         * row serializes differently from a hoisted one, so `spillover()`'s own
+         * drain over the full rows could disagree with it.
          */
         const handle = await instance
           .registerTable(
@@ -794,6 +803,8 @@ export const oecdQueryDataset = tool('oecd_query_dataset', {
             throw err;
           });
 
+        const previewRows = rows.slice(0, Math.min(SPILL_PREVIEW_ROWS, shown));
+        const truncated = previewRows.length < rows.length;
         /**
          * A notice is authored Markdown, and the canvas_id can be the caller's.
          * Both identifiers are code spans: neither can hold a backtick (canvas IDs
@@ -805,16 +816,20 @@ export const oecdQueryDataset = tool('oecd_query_dataset', {
         );
         ctx.enrich.notice(notes.join(' '));
         return {
-          rows: rows.slice(0, Math.min(SPILL_PREVIEW_ROWS, shown)),
+          rows: previewRows,
           row_count: handle.rowCount,
           constant_columns: constantColumns,
           ...queryEcho,
           canvas_id: instance.canvasId,
           table_name: handle.tableName,
-          truncated: true,
+          ...(truncated ? { truncated: true as const } : {}),
           source: 'OECD' as const,
         };
       }
+    } else if (input.stage) {
+      notes.push(
+        'DataCanvas is disabled (CANVAS_PROVIDER_TYPE=none), so nothing was staged and all rows are returned inline.',
+      );
     }
 
     if (notes.length > 0) ctx.enrich.notice(notes.join(' '));
@@ -853,7 +868,9 @@ export const oecdQueryDataset = tool('oecd_query_dataset', {
     const note =
       result.truncated && result.canvas_id
         ? `\n> Truncated — showing the first ${result.rows.length} of ${result.row_count} rows. The rest is on DataCanvas (canvas_id: ${escapeMarkdownInline(result.canvas_id)}, table: ${escapeMarkdownInline(String(result.table_name))}).\n`
-        : `\n> Not truncated — all ${result.rows.length} rows of the result are shown below.\n`;
+        : result.canvas_id
+          ? `\n> Not truncated — all ${result.rows.length} rows of the result are shown below, and the full result is staged on DataCanvas (canvas_id: ${escapeMarkdownInline(result.canvas_id)}, table: ${escapeMarkdownInline(String(result.table_name))}).\n`
+          : `\n> Not truncated — all ${result.rows.length} rows of the result are shown below.\n`;
 
     const lines = [
       `**OECD Dataset Query** — ${result.row_count} observations`,

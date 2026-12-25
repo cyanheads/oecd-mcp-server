@@ -23,13 +23,34 @@ import {
 } from '@/services/oecd-structure/availability.js';
 import { dataflowVersionInput } from '@/services/oecd-structure/dataflow-version.js';
 import {
+  formatFlowRef,
   getStructureService,
   isDataflowNotFound,
   parseFlowRef,
 } from '@/services/oecd-structure/oecd-structure-service.js';
 import type { OecdCode, OecdDataStructure } from '@/services/oecd-structure/types.js';
 import { applyCountLimit, type CountLimit, countLimitSchema } from '@/utils/count-limit.js';
+import { foldText } from '@/utils/fold-text.js';
 import { formatTable } from '@/utils/format-table.js';
+
+/**
+ * Common country names whose OECD `CL_AREA` labels do not match by substring
+ * (e.g. `KOR` is labeled `Korea`, `TUR` is `Türkiye`, `CZE` is `Czechia`).
+ * Keyed by `foldText`-normalized name; resolved only when the whole trimmed,
+ * folded query matches a key and the target code is present in the post-filter
+ * candidate list. `USA` is omitted because `query` already matches code IDs directly.
+ */
+const COUNTRY_QUERY_ALIASES: ReadonlyMap<string, string> = new Map([
+  ['south korea', 'KOR'],
+  ['north korea', 'PRK'],
+  ['turkey', 'TUR'],
+  ['czech republic', 'CZE'],
+  ['uk', 'GBR'],
+  ['great britain', 'GBR'],
+  ['us', 'USA'],
+  ['america', 'USA'],
+  ['holland', 'NLD'],
+]);
 
 /**
  * A page of codes: 50 by default, at most 10,000 — about 1 MB per surface at
@@ -105,7 +126,7 @@ export const oecdGetDimensionValues = tool('oecd_get_dimension_values', {
       .string()
       .optional()
       .describe(
-        'Case-insensitive substring matched against both the code and its label, so "PA" and "percent" each reach the code "PA" / "Percent per annum". Applied after available_only, key, and parent. Omit to page the full matching list.',
+        'Substring matched against both the code and its label — insensitive to letter case, accents, curly apostrophes, Unicode dashes, and non-breaking spaces, so "PA" and "percent" each reach "PA" / "Percent per annum", "turkiye" reaches "Türkiye", and "Cote d\'Ivoire" reaches "Côte d’Ivoire". Also resolves common country-name aliases (e.g. "South Korea" → KOR, "Turkey" → TUR, "UK" → GBR, "US" / "America" → USA, "Czech Republic" → CZE, "Holland" → NLD) when the target code is present in the filtered list. Applied after available_only, key, and parent. Omit to page the full matching list.',
       ),
     available_only: z
       .boolean()
@@ -205,7 +226,7 @@ export const oecdGetDimensionValues = tool('oecd_get_dimension_values', {
       .string()
       .optional()
       .describe(
-        'Present when the page needs explaining — a limit above the per-call maximum, availability that could not be read, a key that matches no series or pins a code that matches only by letter case, a dimension with no codelist, a parent filter or query that matched nothing, or codes beyond the page. One string when several apply; states how to reach the rest.',
+        'Present when the page needs explaining — a limit above the per-call maximum, availability that could not be read, a key that matches no series or pins a code that matches only by letter case, a dimension with no codelist, a country-name alias matched on query, a parent filter or query that matched nothing, or codes beyond the page. One string when several apply; states how to reach the rest.',
       ),
     effectiveQuery: z
       .string()
@@ -229,8 +250,7 @@ export const oecdGetDimensionValues = tool('oecd_get_dimension_values', {
       code: JsonRpcErrorCode.ValidationError,
       when: 'The flow_ref parameter matches neither the {agencyID},{dsd_id}@{df_id} nor the {agencyID},{df_id} format.',
       recovery:
-        'Obtain valid flow_ref values from oecd_search_datasets and pass one unchanged, ' +
-        'e.g. "OECD.SDD.NAD,DSD_NAAG@DF_NAAG_I".',
+        'Obtain valid flow_ref values from oecd_search_datasets — search by the dataflow ID if you only lack the agency — and pass one unchanged, e.g. "OECD.SDD.NAD,DSD_NAAG@DF_NAAG_I".',
     },
     {
       reason: 'dataflow_not_found',
@@ -263,9 +283,9 @@ export const oecdGetDimensionValues = tool('oecd_get_dimension_values', {
     {
       reason: 'invalid_period',
       code: JsonRpcErrorCode.ValidationError,
-      when: 'A period bound is an impossible calendar date or start_period is after end_period.',
+      when: 'A period bound is an impossible calendar date, start_period is after end_period, or OECD could not parse start_period or end_period.',
       recovery:
-        'Use valid SDMX period codes such as "2024", "2024-Q1", or "2024-02-29", with start_period on or before end_period.',
+        'Ensure start_period is on or before end_period and format each as a valid SDMX period code OECD accepts — e.g. "2024", "2024-Q1", "2024-06", or "2024-02-29".',
     },
     {
       reason: 'rate_limited',
@@ -333,13 +353,15 @@ export const oecdGetDimensionValues = tool('oecd_get_dimension_values', {
         `flow_ref "${input.flow_ref}" is not in the expected {agencyID},{dsd_id}@{df_id} or {agencyID},{df_id} format`,
       );
     }
+    const flowRef = formatFlowRef(parts);
 
     /**
      * A form-based client sends "" for a field left blank, which names no key.
      * A key outside the SDMX character set can never reach a URL, so it fails
      * here, before any request.
      */
-    const key = input.key === '' ? undefined : input.key;
+    const trimmedKey = input.key?.trim();
+    const key = trimmedKey === '' ? undefined : trimmedKey;
     if (key !== undefined && !SDMX_KEY_SAFE.test(key)) {
       throw ctx.fail(
         'invalid_key',
@@ -350,6 +372,7 @@ export const oecdGetDimensionValues = tool('oecd_get_dimension_values', {
     if (!bounds.ok) throw ctx.fail('invalid_period', bounds.message);
     const hasPeriod = bounds.startPeriod !== undefined || bounds.endPeriod !== undefined;
     const availableOnly = input.available_only || key !== undefined || hasPeriod;
+    const dimensionId = input.dimension_id.trim();
     const parentFilter = input.parent?.trim() || undefined;
     const limit = applyCountLimit(input.limit, LIMIT, ctx);
 
@@ -371,8 +394,8 @@ export const oecdGetDimensionValues = tool('oecd_get_dimension_values', {
     };
 
     ctx.log.info('Fetching dimension values', {
-      flowRef: input.flow_ref,
-      dimensionId: input.dimension_id,
+      flowRef,
+      dimensionId,
       parent: parentFilter,
       query: input.query,
       availableOnly,
@@ -384,24 +407,27 @@ export const oecdGetDimensionValues = tool('oecd_get_dimension_values', {
     // Fetch the datastructure to find the codelist ref for this dimension
     let dsd: OecdDataStructure;
     try {
-      dsd = await getStructureService().fetchDataStructure(budget, input.flow_ref, input.version);
+      dsd = await getStructureService().fetchDataStructure(budget, flowRef, input.version);
     } catch (err) {
       if (err instanceof Error && isDataflowNotFound(err)) {
         throw ctx.fail(
           'dataflow_not_found',
-          input.version === undefined ? `Dataflow not found: ${input.flow_ref}` : err.message,
+          input.version === undefined ? `Dataflow not found: ${flowRef}` : err.message,
         );
       }
       throw asUpstreamFailure(err);
     }
 
-    const dim = dsd.dimensions.find((d) => d.id === input.dimension_id);
+    const dimensionIdLower = dimensionId.toLowerCase();
+    const dim = dsd.dimensions.find((d) => d.id.toLowerCase() === dimensionIdLower);
     if (!dim) {
+      const timeDim =
+        dsd.timeDimension?.id.toLowerCase() === dimensionIdLower ? dsd.timeDimension : undefined;
       throw ctx.fail(
         'dimension_not_found',
-        dsd.timeDimension?.id === input.dimension_id
-          ? `${input.dimension_id} is the time dimension of ${input.flow_ref} and has no codelist; pass available_only: true with any other dimension for its time_range`
-          : `Dimension "${input.dimension_id}" not found in dataflow ${input.flow_ref}`,
+        timeDim
+          ? `${timeDim.id} is the time dimension of ${flowRef} and has no codelist; pass available_only: true with any other dimension for its time_range`
+          : `Dimension "${dimensionId}" not found in dataflow ${flowRef}`,
       );
     }
 
@@ -413,8 +439,8 @@ export const oecdGetDimensionValues = tool('oecd_get_dimension_values', {
         throw ctx.fail(
           'invalid_key',
           checked.reason === 'too_short'
-            ? `Key "${key}" has ${checked.segmentCount} ${checked.segmentCount === 1 ? 'segment' : 'segments'}, but ${input.flow_ref} has ${checked.dimensionCount} dimensions — one segment each, empty for a wildcard`
-            : `Key "${key}" has ${checked.segmentCount} segments, but ${input.flow_ref} has ${checked.dimensionCount} dimensions — time is not a key segment; pass time filters via start_period / end_period`,
+            ? `Key "${key}" has ${checked.segmentCount} ${checked.segmentCount === 1 ? 'segment' : 'segments'}, but ${flowRef} has ${checked.dimensionCount} dimensions — one segment each, empty for a wildcard`
+            : `Key "${key}" has ${checked.segmentCount} segments, but ${flowRef} has ${checked.dimensionCount} dimensions — time is not a key segment; pass time filters via start_period / end_period`,
         );
       }
       normalizedKey = checked.key;
@@ -471,6 +497,12 @@ export const oecdGetDimensionValues = tool('oecd_get_dimension_values', {
             )
           : undefined,
       ]);
+    if (read?.kind === 'invalid_period') {
+      throw ctx.fail(
+        'invalid_period',
+        `OECD rejected the time range for ${flowRef}: ${read.detail}`,
+      );
+    }
     const availability = read?.kind === 'read' ? read.availability : undefined;
 
     /** One notice — the framework keeps only the last one written. */
@@ -509,15 +541,26 @@ export const oecdGetDimensionValues = tool('oecd_get_dimension_values', {
     const byParent =
       parentFilter !== undefined ? codes.filter((c) => c.parent === parentFilter) : codes;
     const filter = input.query?.trim() ?? '';
-    const term = filter.toLowerCase();
-    const matched = term
-      ? byParent.filter(
-          (c) => c.id.toLowerCase().includes(term) || c.name.toLowerCase().includes(term),
-        )
+    const term = filter ? foldText(filter) : '';
+    const aliasCodeId = term ? COUNTRY_QUERY_ALIASES.get(term) : undefined;
+    const aliased =
+      aliasCodeId !== undefined ? byParent.find((c) => c.id === aliasCodeId) : undefined;
+    const substringMatched = filter
+      ? term
+        ? byParent.filter(
+            (c) =>
+              c.id !== aliased?.id &&
+              (foldText(c.id).includes(term) || foldText(c.name).includes(term)),
+          )
+        : []
       : byParent;
+    const matched = aliased !== undefined ? [aliased, ...substringMatched] : substringMatched;
     const page = matched.slice(input.offset, input.offset + limit.applied);
 
     if (filter) ctx.enrich.echo(filter);
+    if (aliased !== undefined) {
+      notes.push(`"${filter}" matched as ${aliased.id} (${aliased.name}).`);
+    }
 
     if (parentFilter !== undefined && codes.length > 0 && byParent.length === 0) {
       const caseMatch = codes.find(
@@ -525,14 +568,14 @@ export const oecdGetDimensionValues = tool('oecd_get_dimension_values', {
       )?.parent;
       notes.push(
         caseMatch !== undefined
-          ? `No code in ${input.dimension_id} has parent "${parentFilter}" — found parent "${caseMatch}" (parent codes are case-sensitive).`
-          : `No code in ${input.dimension_id} has parent "${parentFilter}". Omit parent to inspect all ${codes.length} codes and their parent values.`,
+          ? `No code in ${dim.id} has parent "${parentFilter}" — found parent "${caseMatch}" (parent codes are case-sensitive).`
+          : `No code in ${dim.id} has parent "${parentFilter}". Omit parent to inspect all ${codes.length} codes and their parent values.`,
       );
     } else if (filter && byParent.length > 0 && matched.length === 0) {
       notes.push(
         parentFilter !== undefined
-          ? `No code in ${input.dimension_id} with parent "${parentFilter}" matches "${filter}". Try a shorter term, or omit query to page ${byParent.length === 1 ? 'the 1 code' : `all ${byParent.length} codes`} under "${parentFilter}".`
-          : `No code in ${input.dimension_id} matches "${filter}". Try a shorter term, or omit query to page the full ${byParent.length}-code list.`,
+          ? `No code in ${dim.id} with parent "${parentFilter}" matches "${filter}". Try a shorter term, or omit query to page ${byParent.length === 1 ? 'the 1 code' : `all ${byParent.length} codes`} under "${parentFilter}".`
+          : `No code in ${dim.id} matches "${filter}". Try a shorter term, or omit query to page the full ${byParent.length}-code list.`,
       );
     } else if (page.length < matched.length) {
       const shown = input.offset + page.length;
@@ -551,8 +594,8 @@ export const oecdGetDimensionValues = tool('oecd_get_dimension_values', {
     if (notes.length > 0) ctx.enrich.notice(notes.join(' '));
 
     ctx.log.info('Dimension values fetched', {
-      flowRef: input.flow_ref,
-      dimensionId: input.dimension_id,
+      flowRef,
+      dimensionId: dim.id,
       codelistSize: codelist?.length,
       availability: read?.kind,
       matchCount: matched.length,
@@ -560,9 +603,9 @@ export const oecdGetDimensionValues = tool('oecd_get_dimension_values', {
     });
 
     return {
-      flow_ref: input.flow_ref,
+      flow_ref: flowRef,
       ...(dsd.version === undefined ? {} : { version: dsd.version }),
-      dimension_id: input.dimension_id,
+      dimension_id: dim.id,
       codes: page.map((c) => ({
         id: c.id,
         name: c.name,

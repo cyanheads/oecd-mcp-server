@@ -67,9 +67,35 @@ export interface OecdExternalResource {
   url: string;
 }
 
+/** Default Data Explorer selection parsed from a dataflow's `DEFAULT` annotation. */
+export interface OecdDefaultSelection {
+  /** Upper period bound from `TIME_PERIOD_END`, as published. */
+  endPeriod?: string | undefined;
+  /**
+   * Dot-delimited key with dimensions pinned by the annotation and empty
+   * wildcards for all others. Omitted when no dimension is pinned.
+   */
+  key?: string | undefined;
+  /**
+   * Trailing observation count per series from `LASTNOBSERVATIONS`. Omitted
+   * when `endPeriod` is present because OECD applies last-N before `end_period`.
+   */
+  lastNObservations?: number | undefined;
+  /** Trailing period count across the dataflow from `LASTNPERIODS` (not a query input). */
+  lastNPeriods?: number | undefined;
+  /** Lower period bound from `TIME_PERIOD_START`, as published. */
+  startPeriod?: string | undefined;
+}
+
 /** Datastructure metadata for a dataflow, at the revision the dataflow references. */
 export interface OecdDataStructure {
   agencyId: string;
+  /**
+   * Canonical `{agencyID},{id}` from OECD's `data.dataflows[0]` when it matches
+   * `flowRef` case-insensitively, so follow-up structure reads reuse cache
+   * entries and address canonical constraint identifiers.
+   */
+  canonicalFlowRef?: string | undefined;
   /** Dimension IDs, including time, whose concept schemes could not be read. */
   conceptLookupFailedFor?: string[];
   /**
@@ -81,6 +107,11 @@ export interface OecdDataStructure {
    * but answers its data and availability reads with a 500.
    */
   dataRoot: string;
+  /**
+   * Default Data Explorer view parsed from the dataflow's `DEFAULT`
+   * annotation. Absent when OECD publishes none or the annotation is malformed.
+   */
+  defaultSelection?: OecdDefaultSelection | undefined;
   /**
    * Full dataflow abstract as plain text with valid `<a>` links preserved as
    * Markdown `[label](url)`. Absent when OECD publishes no description.

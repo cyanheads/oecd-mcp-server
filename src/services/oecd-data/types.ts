@@ -5,8 +5,12 @@
 
 /** A decoded observation row — dimension and attribute codes resolved to human-readable labels, each code kept beside its label. */
 export interface DecodedRow {
-  /** OECD attribution — always "OECD". */
-  source: 'OECD';
+  /**
+   * OECD attribution — `"OECD"` unless the dataflow emits a component whose ID
+   * matches `source` case-insensitively, in which case OECD's component owns
+   * the column and the server's synthetic `source` field is omitted.
+   */
+  source?: string;
   /**
    * Observation value, already multiplied by {@link DecodedRow.value_scale}
    * (null when the observation carries no numeric value).
@@ -20,6 +24,12 @@ export interface DecodedRow {
    */
   value_scale: number;
   /**
+   * Text observation value verbatim, present only when the observation carries
+   * a string value (omitted on numeric and null observations). Never scaled by
+   * `UNIT_MULT`.
+   */
+  value_text?: string;
+  /**
    * One entry per dimension and per attribute the response presents — at the
    * dataset, dimension-group, or observation level — holding its label, e.g.
    * `{ REF_AREA: "United States", UNIT_MULT: "Billions" }`, plus `<ID>_code`
@@ -27,7 +37,7 @@ export interface DecodedRow {
    * attributes, whose value is already the code, have none. Attributes absent
    * from a slice are omitted from the row.
    */
-  [component: string]: string | number | null;
+  [component: string]: string | number | null | undefined;
 }
 
 /** One column of a decoded result, in row order. */
@@ -38,10 +48,16 @@ export interface OecdColumn {
    */
   codeColumn?: string;
   /**
-   * Column name — `value`, `value_scale`, `source`, a dimension or attribute
-   * ID, or the `<ID>_code` column that follows a coded component.
+   * Column name — `value`, `value_scale`, `value_text`, `source`, a dimension
+   * or attribute ID, or the `<ID>_code` column that follows a coded component.
    */
   name: string;
+  /**
+   * True on the server's synthetic `source` attribution column (absent on
+   * OECD-published dimensions and attributes, including a lowercase `source`
+   * component).
+   */
+  synthetic?: true;
   /** JS type of the column's values. */
   type: 'number' | 'string';
 }

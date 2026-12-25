@@ -8,7 +8,7 @@
  */
 
 import { JsonRpcErrorCode, McpError } from '@cyanheads/mcp-ts-core/errors';
-import { NORMALIZED_AWAY_KEY } from '@/services/oecd-data/oecd-data-service.js';
+import { DATE_REJECTION, NORMALIZED_AWAY_KEY } from '@/services/oecd-data/oecd-data-service.js';
 import { upstreamStatus } from '@/services/oecd-http/oecd-http.js';
 import { isBudgetExpiry, type UpstreamBudget } from '@/services/oecd-http/upstream-budget.js';
 import { versionFromDataflowUrn } from './dataflow-version.js';
@@ -40,7 +40,9 @@ export interface OecdAvailability {
 export type AvailabilityOutcome =
   | { readonly availability: OecdAvailability; readonly kind: 'read' }
   /** `failure` says what went wrong, in a clause fit for a notice. */
-  | { readonly failure: string; readonly kind: 'failed' };
+  | { readonly failure: string; readonly kind: 'failed' }
+  /** OECD rejected the requested period bounds with its date-format text. */
+  | { readonly detail: string; readonly kind: 'invalid_period' };
 
 /** Optional SDMX period bounds as passed to an upstream read. */
 interface PeriodBounds {
@@ -128,14 +130,15 @@ export function dotOnlyKeyNotice(key: string, dimensionCount: number): string | 
  */
 export async function readAvailability(
   budget: UpstreamBudget,
-  dsd: Pick<OecdDataStructure, 'dataRoot' | 'flowRef' | 'version'>,
+  dsd: Pick<OecdDataStructure, 'canonicalFlowRef' | 'dataRoot' | 'flowRef' | 'version'>,
   key: string | undefined,
   root: string = dsd.dataRoot,
   bounds?: PeriodBounds,
   version?: string,
 ): Promise<AvailabilityOutcome> {
+  const targetFlowRef = dsd.canonicalFlowRef ?? dsd.flowRef;
   // The path percent-encodes the `@` of a combined flow ref.
-  const flow = dsd.flowRef.replaceAll('@', '%40') + (version === undefined ? '' : `,${version}`);
+  const flow = targetFlowRef.replaceAll('@', '%40') + (version === undefined ? '' : `,${version}`);
   const search = new URLSearchParams({ mode: 'available' });
   if (bounds?.startPeriod !== undefined) search.set('startPeriod', bounds.startPeriod);
   if (bounds?.endPeriod !== undefined) search.set('endPeriod', bounds.endPeriod);
@@ -144,8 +147,8 @@ export async function readAvailability(
       budget,
       {
         attempts: 'once',
-        decode: (payload) => parseAvailability(payload, dsd.flowRef),
-        failureMessage: `Failed to fetch OECD availability for ${dsd.flowRef}`,
+        decode: (payload) => parseAvailability(payload, targetFlowRef),
+        failureMessage: `Failed to fetch OECD availability for ${targetFlowRef}`,
         url: `${root}/availableconstraint/${flow}/${availabilityKey(key)}/all/all?${search}`,
       },
     );
@@ -166,6 +169,16 @@ export async function readAvailability(
   } catch (err) {
     if (budget.signal?.aborted || isBudgetExpiry(err) || !(err instanceof McpError)) throw err;
     if (err.code === JsonRpcErrorCode.RequestCancelled) throw err;
+    const upstream = upstreamStatus(err);
+    const detail = upstream?.body.trim();
+    if (
+      upstream &&
+      detail !== undefined &&
+      (upstream.status === 400 || upstream.status === 403 || upstream.status === 422) &&
+      DATE_REJECTION.test(detail)
+    ) {
+      return { detail, kind: 'invalid_period' };
+    }
     return { failure: failureClause(err), kind: 'failed' };
   }
 }
@@ -383,20 +396,20 @@ export function validatePeriodBounds(
   startPeriod: string | undefined,
   endPeriod: string | undefined,
 ): ({ ok: true } & PeriodBounds) | { ok: false; message: string } {
-  const startBound = startPeriod?.trim() ? startPeriod : undefined;
-  const endBound = endPeriod?.trim() ? endPeriod : undefined;
+  const startBound = startPeriod?.trim() || undefined;
+  const endBound = endPeriod?.trim() || undefined;
   const start = startBound === undefined ? undefined : periodDays(startBound);
   const end = endBound === undefined ? undefined : periodDays(endBound);
   if (start === null) {
-    return { ok: false, message: `start_period "${startPeriod}" is not a valid calendar date` };
+    return { ok: false, message: `start_period "${startBound}" is not a valid calendar date` };
   }
   if (end === null) {
-    return { ok: false, message: `end_period "${endPeriod}" is not a valid calendar date` };
+    return { ok: false, message: `end_period "${endBound}" is not a valid calendar date` };
   }
   if (start && end && start.first > end.last) {
     return {
       ok: false,
-      message: `start_period "${startPeriod}" is after end_period "${endPeriod}"`,
+      message: `start_period "${startBound}" is after end_period "${endBound}"`,
     };
   }
   return { ok: true, startPeriod: startBound, endPeriod: endBound };

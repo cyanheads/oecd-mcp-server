@@ -24,6 +24,7 @@ import type { UpstreamBudget } from '@/services/oecd-http/upstream-budget.js';
 import { sdmxVersion, versionFromDataflowUrn } from '@/services/oecd-structure/dataflow-version.js';
 import {
   fetchExternalServiceRoot,
+  formatFlowRef,
   parseFlowRef,
 } from '@/services/oecd-structure/oecd-structure-service.js';
 import type { DecodedRow, OecdColumn, OecdDataResult } from './types.js';
@@ -57,7 +58,7 @@ const DATA_ACCEPT = 'application/vnd.sdmx.data+json;version=2.0';
 
 /** Plain-text query rejection shapes OECD also returns with HTTP 403. */
 const KEY_REJECTION = /^Not enough key values in query, expecting \d+ got \d+$/i;
-const DATE_REJECTION = /^Semantic Error - Invalid Date Format `[^<>\r\n]*`$/i;
+export const DATE_REJECTION = /^Semantic Error - Invalid Date Format `[^<>\r\n]*`$/i;
 
 /**
  * Attribute whose code ID is the base-10 exponent the observation value is
@@ -331,6 +332,7 @@ export class OecdDataService {
     if (!parts) {
       throw new Error(`Invalid flow_ref format: ${flowRef}`);
     }
+    const canonicalFlowRef = formatFlowRef(parts);
     const { dataRoot, version } = options ?? {};
     if (version !== undefined && sdmxVersion(version) === undefined) {
       throw validationError('Invalid dataflow version', { version });
@@ -340,7 +342,9 @@ export class OecdDataService {
     // SDMX keys use dots as dimension separators, '+' for multi-value, and alphanumerics/underscores.
     // Reject any characters that could alter the URL path structure (e.g. '/', '\0', '?', '#').
     if (!SDMX_KEY_SAFE.test(key)) {
-      throw validationError('Dimension key contains characters SDMX does not allow', { flowRef });
+      throw validationError('Dimension key contains characters SDMX does not allow', {
+        flowRef: canonicalFlowRef,
+      });
     }
 
     // The combined form needs `@` percent-encoded; a bare DF-only ref has no
@@ -357,7 +361,7 @@ export class OecdDataService {
     if (dataRoot !== undefined && dataRoot !== this.baseUrl) {
       return settleObservations(
         loadObservations(budget, `${dataRoot}${path}`),
-        flowRef,
+        canonicalFlowRef,
         dataRoot,
         version,
       );
@@ -366,20 +370,20 @@ export class OecdDataService {
     try {
       const data = await probeConfiguredRoot(budget, primary);
       return {
-        ...decodeUpstream(() => decodeObservations(data, flowRef, version)),
+        ...decodeUpstream(() => decodeObservations(data, canonicalFlowRef, version)),
         serviceRoot: this.baseUrl,
       };
     } catch (err) {
       const empty = emptyResultFor(err, this.baseUrl);
       if (empty) return empty;
-      if (!mayLiveElsewhere(err)) throw dataFetchFailure(err, flowRef);
+      if (!mayLiveElsewhere(err)) throw dataFetchFailure(err, canonicalFlowRef);
 
-      const serviceRoot = await fetchExternalServiceRoot(budget, this.baseUrl, flowRef);
+      const serviceRoot = await fetchExternalServiceRoot(budget, this.baseUrl, canonicalFlowRef);
       // The delegated root owns the data, so its refusal is the one to report.
       if (serviceRoot !== undefined) {
         return settleObservations(
           loadObservations(budget, `${serviceRoot}${path}`),
-          flowRef,
+          canonicalFlowRef,
           serviceRoot,
           version,
         );
@@ -389,10 +393,10 @@ export class OecdDataService {
       // own. A 404 is terminal — the dataflow is nowhere. A 500 is the
       // transient fault it looked like before delegation was ruled out, and
       // gets the attempts the probe withheld, less the one already spent.
-      if (upstreamStatus(err)?.status !== 500) throw dataFetchFailure(err, flowRef);
+      if (upstreamStatus(err)?.status !== 500) throw dataFetchFailure(err, canonicalFlowRef);
       return settleObservations(
         loadObservations(budget, primary, 1),
-        flowRef,
+        canonicalFlowRef,
         this.baseUrl,
         version,
       );
@@ -636,17 +640,17 @@ function decodeObservations(
    * holds a single value, which SDMX-JSON may present at the dataset level
    * instead. Both levels merge into one list in key order.
    */
-  const dimsMeta = structure?.dimensions as Record<string, unknown> | undefined;
-  const attrsMeta = structure?.attributes as Record<string, unknown> | undefined;
+  const dimsMeta = sdmxRecord(structure.dimensions, 'dimensions');
+  const attrsMeta = structure.attributes as Record<string, unknown> | undefined;
   const dataSetDimensions = indexDimensions(
-    (dimsMeta?.dataSet ?? []) as Array<Record<string, unknown>>,
+    (dimsMeta.dataSet ?? []) as Array<Record<string, unknown>>,
     0,
     false,
   );
   const dimensions = [
     ...dataSetDimensions,
     ...indexDimensions(
-      (dimsMeta?.observation ?? []) as Array<Record<string, unknown>>,
+      (dimsMeta.observation ?? []) as Array<Record<string, unknown>>,
       dataSetDimensions.length,
       true,
     ),
@@ -683,17 +687,17 @@ function decodeObservations(
   /**
    * Declared shape, not observed shape. An attribute that resolves on only a
    * handful of rows still gets a column, so a consumer sizing itself from a
-   * sample of the rows does not drop it.
+   * sample of the rows does not drop it. Omit the server's synthetic `source`
+   * column whenever any emitted dimension or populated attribute collides with
+   * `source` case-insensitively (DuckDB column names are case-insensitive).
    */
-  const columns: OecdColumn[] = [
-    { name: 'value', type: 'number' },
-    { name: 'value_scale', type: 'number' },
-    { name: 'source', type: 'string' },
+  const componentCols: OecdColumn[] = [
     ...dimensions.flatMap(componentColumns),
     ...[...dataSetAttributes, ...groupAttributes, ...observationAttributes]
       .filter((a) => a.values.length > 0)
       .flatMap(componentColumns),
   ];
+  const hasSyntheticSource = !componentCols.some((c) => c.name.toLowerCase() === 'source');
 
   /**
    * Rows sort on each observation-level dimension's code in key order, with
@@ -715,17 +719,29 @@ function decodeObservations(
   /**
    * Observations are `[obsValue, attrIdx0, attrIdx1, …]` keyed by a
    * colon-delimited dimension index tuple, e.g. `"0:0:2:3:0:0"` — so attribute
-   * n sits at array position n + 1.
+   * n sits at array position n + 1. When a key matches nothing, OECD can answer
+   * HTTP 200 with `action: "Information"` and omit `observations` completely;
+   * a present non-object `observations` member still fails via `sdmxRecord`.
    */
-  const observations = sdmxRecord(dataSet.observations, 'observations');
+  const observations =
+    dataSet.observations === undefined ? {} : sdmxRecord(dataSet.observations, 'observations');
 
+  let hasTextValue = false;
   const decoded: Array<{ codes: string[]; row: DecodedRow }> = [];
 
   for (const [key, obsValues] of Object.entries(observations)) {
     if (!Array.isArray(obsValues)) throw new TypeError('Expected SDMX observation array');
     const indices = key.split(':').map(Number);
+    const obsVal = obsValues[0];
+    const isText = typeof obsVal === 'string';
+    if (isText) hasTextValue = true;
     // Key order is the rendered column order — keep it aligned with `columns`.
-    const row: DecodedRow = { value: null, value_scale: 1, source: 'OECD' };
+    const row: DecodedRow = {
+      value: null,
+      value_scale: 1,
+      ...(isText ? { value_text: obsVal } : {}),
+      ...(hasSyntheticSource ? { source: 'OECD' } : {}),
+    };
     // Value index per series-key position — the coordinates a dimension-group key names.
     const seriesKey: Array<number | undefined> = [];
 
@@ -751,8 +767,7 @@ function decodeObservations(
       exponent = setAttribute(row, attribute, obsValues[i + 1]) ?? exponent;
     }
 
-    const numVal = obsValues[0];
-    row.value = typeof numVal === 'number' ? applyScale(numVal, exponent) : null;
+    row.value = typeof obsVal === 'number' ? applyScale(obsVal, exponent) : null;
     row.value_scale = 10 ** exponent;
 
     const codes = sortDimensions.map((d) => {
@@ -761,6 +776,16 @@ function decodeObservations(
     });
     decoded.push({ codes, row });
   }
+
+  const columns: OecdColumn[] = [
+    { name: 'value', type: 'number' },
+    { name: 'value_scale', type: 'number' },
+    ...(hasTextValue ? [{ name: 'value_text', type: 'string' as const }] : []),
+    ...(hasSyntheticSource
+      ? [{ name: 'source', synthetic: true as const, type: 'string' as const }]
+      : []),
+    ...componentCols,
+  ];
 
   const rows = decoded.sort((a, b) => compareCodes(a.codes, b.codes)).map(({ row }) => row);
   return {

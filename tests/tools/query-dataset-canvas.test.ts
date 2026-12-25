@@ -397,7 +397,10 @@ describe('query dataset real canvas lifecycle', () => {
     );
     respond(true);
     await expect(
-      oecdQueryDataset.handler({ ...input, canvas_id: existing?.canvasId }, ctx),
+      oecdQueryDataset.handler(
+        oecdQueryDataset.input.parse({ ...input, canvas_id: existing?.canvasId }),
+        ctx,
+      ),
     ).rejects.toBe(failure);
     expect(canvas.countForTenant(ctx)).toBe(owned ? 1 : 0);
     if (existing) {
@@ -411,7 +414,9 @@ describe('query dataset real canvas lifecycle', () => {
     vi.spyOn(provider, 'registerTable').mockRejectedValue(failure);
     vi.spyOn(canvas, 'drop').mockRejectedValue(new Error('Deliberate cleanup failure'));
     respond(true);
-    await expect(oecdQueryDataset.handler(input, ctx)).rejects.toBe(failure);
+    await expect(oecdQueryDataset.handler(oecdQueryDataset.input.parse(input), ctx)).rejects.toBe(
+      failure,
+    );
   });
 
   it('spills a >25-row overflow to a 25-row preview head on both surfaces while staging every row in DuckDB', async () => {
@@ -488,5 +493,576 @@ describe('query dataset real canvas lifecycle', () => {
       rows: [{ n: totalRows, max_val: totalRows }],
       row_count: 1,
     });
+  });
+
+  it('#77: stages text observations as VARCHAR value_text alongside DOUBLE value in DuckDB', async () => {
+    const payload = {
+      data: {
+        dataSets: [
+          {
+            observations: {
+              '0:0': ['Yes'],
+              '0:1': ['No'],
+              '0:2': ['3'],
+              '0:3': [null],
+            },
+          },
+        ],
+        structures: [
+          {
+            dimensions: {
+              observation: [
+                { id: 'REF_AREA', values: [{ id: 'AUS', name: 'Australia' }] },
+                {
+                  id: 'MEASURE',
+                  values: [
+                    { id: 'M1', name: 'Q1' },
+                    { id: 'M2', name: 'Q2' },
+                    { id: 'M3', name: 'Q3' },
+                    { id: 'M4', name: 'Q4' },
+                  ],
+                },
+              ],
+            },
+          },
+        ],
+      },
+    };
+    http.reset();
+    http.route(
+      { match: /^https:\/\/fake.oecd.test\/data\//, respond: () => Response.json(payload) },
+      { match: () => true, respond: () => Promise.reject(new Error('unmocked fetch')) },
+    );
+
+    const output = await runToolContract(oecdQueryDataset, {
+      flow_ref: input.flow_ref,
+      key: 'all',
+      stage: true,
+    });
+    expect(output.isError).toBeUndefined();
+    const result = output.structuredContent as { canvas_id: string; table_name: string };
+
+    const described = await runToolContract(oecdDataframeDescribe, { canvas_id: result.canvas_id });
+    const cols = (
+      described.structuredContent as {
+        tables: Array<{ columns: Array<{ name: string; type: string }> }>;
+      }
+    ).tables[0]?.columns;
+    expect(cols).toEqual(
+      expect.arrayContaining([
+        { name: 'value', type: 'DOUBLE' },
+        { name: 'value_text', type: 'VARCHAR' },
+      ]),
+    );
+
+    const queried = await runToolContract(oecdDataframeQuery, {
+      canvas_id: result.canvas_id,
+      sql: `SELECT CAST(COUNT(*) AS INTEGER) AS n, CAST(COUNT(value) AS INTEGER) AS with_value, CAST(COUNT(value_text) AS INTEGER) AS with_text FROM "${result.table_name}"`,
+    });
+    expect(queried.structuredContent).toMatchObject({
+      rows: [{ n: 4, with_value: 0, with_text: 3 }],
+      row_count: 1,
+    });
+  });
+
+  it.each([
+    ['attribute', 'varying'],
+    ['attribute', 'constant'],
+    ['dimension', 'varying'],
+    ['dimension', 'constant'],
+  ] as const)(
+    '#78: stages a dataflow with a %s SOURCE (%s) in DuckDB without column collision',
+    async (kind, mode) => {
+      const varying = mode === 'varying';
+      const payload =
+        kind === 'attribute'
+          ? {
+              data: {
+                dataSets: [{ observations: { '0:0': [260, 0], '1:0': [0.2, varying ? 1 : 0] } }],
+                structures: [
+                  {
+                    dimensions: {
+                      observation: [
+                        {
+                          id: 'REF_AREA',
+                          values: [
+                            { id: 'AUS', name: 'Australia' },
+                            { id: 'FRA', name: 'France' },
+                          ],
+                        },
+                        { id: 'TIME_PERIOD', values: [{ id: '2022' }] },
+                      ],
+                    },
+                    attributes: {
+                      observation: [
+                        {
+                          id: 'SOURCE',
+                          values: [
+                            { id: 'UNSD', name: 'UNSD' },
+                            { id: 'OECD', name: 'OECD' },
+                          ],
+                        },
+                      ],
+                    },
+                  },
+                ],
+              },
+            }
+          : {
+              data: {
+                dataSets: [
+                  { observations: { '0:0:0': [12], [varying ? '1:1:0' : '1:0:0']: [34] } },
+                ],
+                structures: [
+                  {
+                    dimensions: {
+                      observation: [
+                        {
+                          id: 'REF_AREA',
+                          values: [
+                            { id: 'AUS', name: 'Australia' },
+                            { id: 'FRA', name: 'France' },
+                          ],
+                        },
+                        {
+                          id: 'SOURCE',
+                          values: [
+                            { id: 'UNSD', name: 'UNSD' },
+                            { id: 'OECD', name: 'OECD' },
+                          ],
+                        },
+                        { id: 'TIME_PERIOD', values: [{ id: '2022' }] },
+                      ],
+                    },
+                  },
+                ],
+              },
+            };
+
+      http.reset();
+      http.route(
+        { match: /^https:\/\/fake.oecd.test\/data\//, respond: () => Response.json(payload) },
+        { match: () => true, respond: () => Promise.reject(new Error('unmocked fetch')) },
+      );
+
+      const output = await runToolContract(oecdQueryDataset, {
+        flow_ref: input.flow_ref,
+        key: 'all',
+        stage: true,
+      });
+      expect(output.isError).toBeUndefined();
+      const result = output.structuredContent as {
+        canvas_id: string;
+        constant_columns: Record<string, unknown>;
+        source: string;
+        table_name: string;
+      };
+      expect(result.source).toBe('OECD');
+      if (varying) expect(result.constant_columns).not.toHaveProperty('SOURCE');
+      else
+        expect(result.constant_columns).toHaveProperty('SOURCE', { code: 'UNSD', label: 'UNSD' });
+
+      const described = await runToolContract(oecdDataframeDescribe, {
+        canvas_id: result.canvas_id,
+      });
+      const colNames = (
+        described.structuredContent as { tables: Array<{ columns: Array<{ name: string }> }> }
+      ).tables[0]?.columns.map((c) => c.name);
+      expect(colNames).toContain('SOURCE');
+      expect(colNames).toContain('SOURCE_code');
+      expect(colNames).not.toContain('source');
+
+      const queried = await runToolContract(oecdDataframeQuery, {
+        canvas_id: result.canvas_id,
+        sql: `SELECT "REF_AREA_code", "SOURCE", "SOURCE_code" FROM "${result.table_name}" ORDER BY "REF_AREA_code"`,
+      });
+      expect(queried.structuredContent).toMatchObject({
+        row_count: 2,
+        rows: [
+          { REF_AREA_code: 'AUS', SOURCE: 'UNSD', SOURCE_code: 'UNSD' },
+          {
+            REF_AREA_code: 'FRA',
+            SOURCE: varying ? 'OECD' : 'UNSD',
+            SOURCE_code: varying ? 'OECD' : 'UNSD',
+          },
+        ],
+      });
+    },
+  );
+
+  it('#86: stage: true on <=25 inline rows stages all rows, omits truncated, and renders handle once on both surfaces', async () => {
+    const output = await runToolContract(oecdQueryDataset, { ...input, stage: true });
+    expect(output.isError).toBeUndefined();
+    const result = output.structuredContent as {
+      canvas_id: string;
+      notice: string;
+      row_count: number;
+      rows: unknown[];
+      table_name: string;
+      truncated?: boolean;
+    };
+
+    expect(result.row_count).toBe(3);
+    expect(result.rows).toHaveLength(3);
+    expect(result.truncated).toBeUndefined();
+    expect(result).not.toHaveProperty('truncated');
+    expect(result.canvas_id).toMatch(/^[A-Za-z0-9_-]{10}$/);
+    expect(result.table_name).toMatch(/^spilled_[0-9a-f]{8}$/);
+    expect(canvas.countForTenant(ctx)).toBe(1);
+
+    const text = textOf(output);
+    expect(text).toContain('Not truncated — all 3 rows');
+    expect(text).toContain(result.canvas_id);
+    expect(text).toContain(result.table_name);
+    expect(text.match(/oecd_dataframe_describe/g)).toHaveLength(1);
+    expect(text.match(/oecd_dataframe_query/g)).toHaveLength(1);
+
+    const queried = await runToolContract(oecdDataframeQuery, {
+      canvas_id: result.canvas_id,
+      sql: `SELECT CAST(COUNT(*) AS INTEGER) AS n FROM "${result.table_name}"`,
+    });
+    expect(queried.structuredContent).toMatchObject({ rows: [{ n: 3 }], row_count: 1 });
+  });
+
+  it('#86: stage: true on >25 inline rows (under 100k chars) stages all rows and returns 25 preview rows with truncated: true', async () => {
+    const totalRows = 30;
+    const observations: Record<string, Array<number>> = {};
+    const periods = Array.from({ length: totalRows }, (_, i) => ({ id: String(1995 + i) }));
+    for (let i = 0; i < totalRows; i++) observations[`0:${i}`] = [i + 1];
+    const payload = {
+      data: {
+        dataSets: [{ observations }],
+        structures: [
+          {
+            dimensions: {
+              observation: [
+                { id: 'REF_AREA', values: [{ id: 'USA', name: 'United States' }] },
+                { id: 'TIME_PERIOD', values: periods },
+              ],
+            },
+          },
+        ],
+      },
+    };
+    http.reset();
+    http.route(
+      { match: /^https:\/\/fake.oecd.test\/data\//, respond: () => Response.json(payload) },
+      { match: () => true, respond: () => Promise.reject(new Error('unmocked fetch')) },
+    );
+
+    // Without stage: true, 30 rows stay inline and mint no canvas.
+    const inlineOut = await runToolContract(oecdQueryDataset, {
+      flow_ref: input.flow_ref,
+      key: 'all',
+    });
+    expect(inlineOut.structuredContent).toMatchObject({ row_count: totalRows });
+    expect((inlineOut.structuredContent as { rows: unknown[] }).rows).toHaveLength(totalRows);
+    expect(inlineOut.structuredContent).not.toHaveProperty('canvas_id');
+    expect(inlineOut.structuredContent).not.toHaveProperty('truncated');
+    expect(canvas.countForTenant(ctx)).toBe(0);
+
+    // With stage: true, all 30 rows stage and 25 preview rows return with truncated: true.
+    const stagedOut = await runToolContract(oecdQueryDataset, {
+      flow_ref: input.flow_ref,
+      key: 'all',
+      stage: true,
+    });
+    const result = stagedOut.structuredContent as {
+      canvas_id: string;
+      row_count: number;
+      rows: unknown[];
+      table_name: string;
+      truncated: boolean;
+    };
+    expect(result.row_count).toBe(totalRows);
+    expect(result.rows).toHaveLength(25);
+    expect(result.truncated).toBe(true);
+    expect(textOf(stagedOut)).toContain(`Truncated — showing the first 25 of ${totalRows} rows`);
+
+    const counted = await runToolContract(oecdDataframeQuery, {
+      canvas_id: result.canvas_id,
+      sql: `SELECT CAST(COUNT(*) AS INTEGER) AS n FROM "${result.table_name}"`,
+    });
+    expect(counted.structuredContent).toMatchObject({ rows: [{ n: totalRows }], row_count: 1 });
+  });
+
+  it('#86: stage: true with an existing canvas_id (trimmed per #83) stages alongside prior tables even with pool full', async () => {
+    const existing = await canvas.acquire(undefined, ctx);
+    await existing.registerTable('keep', [{ yr: '2020', weight: 10 }], {
+      schema: [
+        { name: 'yr', type: 'VARCHAR' },
+        { name: 'weight', type: 'DOUBLE' },
+      ],
+    });
+    await canvas.acquire(undefined, ctx);
+
+    const output = await runToolContract(oecdQueryDataset, {
+      ...input,
+      canvas_id: ` ${existing.canvasId} `,
+      stage: true,
+    });
+    expect(output.isError).toBeUndefined();
+    const result = output.structuredContent as { canvas_id: string; table_name: string };
+    expect(result.canvas_id).toBe(existing.canvasId);
+    expect(result).not.toHaveProperty('truncated');
+    expect(canvas.countForTenant(ctx)).toBe(2);
+
+    const joined = await runToolContract(oecdDataframeQuery, {
+      canvas_id: existing.canvasId,
+      sql: `SELECT k.weight, t.value FROM keep k JOIN "${result.table_name}" t ON t."TIME_PERIOD" = k.yr`,
+    });
+    expect(joined.structuredContent).toMatchObject({
+      rows: [{ weight: 10, value: 7 }],
+      row_count: 1,
+    });
+  });
+
+  it('#86: stage: true with expired canvas_id fails canvas_not_found with zero OECD requests', async () => {
+    const expiredId = (await canvas.acquire(undefined, ctx)).canvasId;
+    now += DEFAULT_CANVAS_REGISTRY_OPTIONS.ttlMs + 1;
+
+    const output = await runToolContract(oecdQueryDataset, {
+      ...input,
+      canvas_id: expiredId,
+      stage: true,
+    });
+    expect(http.calls).toHaveLength(0);
+    expect(output.isError).toBe(true);
+    expect(output.structuredContent).toMatchObject({
+      error: { code: JsonRpcErrorCode.NotFound, data: { reason: 'canvas_not_found' } },
+    });
+  });
+
+  it('#86: stage: true on no_results throws no_results without minting a canvas', async () => {
+    http.reset();
+    http.route(
+      { match: /^https:\/\/fake.oecd.test\/dataflow\//, respond: dsdResponse },
+      {
+        match: /^https:\/\/fake.oecd.test\/data\//,
+        respond: () => new Response('NoResultsFound', { status: 404 }),
+      },
+      {
+        match: /^https:\/\/fake.oecd.test\/availableconstraint\//,
+        respond: () => new Response('NoResultsFound', { status: 404 }),
+      },
+    );
+
+    const output = await runToolContract(oecdQueryDataset, { ...input, stage: true });
+    expect(output.isError).toBe(true);
+    expect(output.structuredContent).toMatchObject({
+      error: { code: JsonRpcErrorCode.NotFound, data: { reason: 'no_results' } },
+    });
+    expect(canvas.countForTenant(ctx)).toBe(0);
+  });
+
+  it('#78: spilling a >100k SOURCE attribute payload without stage succeeds in DuckDB', async () => {
+    const payload = {
+      data: {
+        dataSets: [{ observations: { '0:0': [260, 0], '1:0': [0.2, 1] } }],
+        structures: [
+          {
+            dimensions: {
+              observation: [
+                {
+                  id: 'REF_AREA',
+                  values: [
+                    { id: 'AUS', name: `Australia ${'x'.repeat(60_000)}` },
+                    { id: 'FRA', name: `France ${'y'.repeat(60_000)}` },
+                  ],
+                },
+                { id: 'TIME_PERIOD', values: [{ id: '2022' }] },
+              ],
+            },
+            attributes: {
+              observation: [
+                {
+                  id: 'SOURCE',
+                  values: [
+                    { id: 'UNSD', name: 'UNSD' },
+                    { id: 'OECD', name: 'OECD' },
+                  ],
+                },
+              ],
+            },
+          },
+        ],
+      },
+    };
+    http.reset();
+    http.route(
+      { match: /^https:\/\/fake.oecd.test\/data\//, respond: () => Response.json(payload) },
+      { match: () => true, respond: () => Promise.reject(new Error('unmocked fetch')) },
+    );
+
+    const output = await runToolContract(oecdQueryDataset, {
+      flow_ref: input.flow_ref,
+      key: 'all',
+    });
+    expect(output.isError).toBeUndefined();
+    const result = output.structuredContent as { canvas_id: string; table_name: string };
+    const queried = await runToolContract(oecdDataframeQuery, {
+      canvas_id: result.canvas_id,
+      sql: `SELECT "SOURCE" FROM "${result.table_name}" ORDER BY "REF_AREA_code"`,
+    });
+    expect(queried.structuredContent).toMatchObject({
+      rows: [{ SOURCE: 'UNSD' }, { SOURCE: 'OECD' }],
+      row_count: 2,
+    });
+  });
+
+  it('#86: stage: true at exact 25-row boundary omits truncated; stage: true on a spill sets truncated: true', async () => {
+    const observations: Record<string, Array<number>> = {};
+    const periods = Array.from({ length: 25 }, (_, i) => ({ id: String(2000 + i) }));
+    for (let i = 0; i < 25; i++) observations[`0:${i}`] = [i + 1];
+    http.reset();
+    http.route(
+      {
+        match: /^https:\/\/fake.oecd.test\/data\//,
+        once: true,
+        respond: () =>
+          Response.json({
+            data: {
+              dataSets: [{ observations }],
+              structures: [
+                {
+                  dimensions: {
+                    observation: [
+                      { id: 'REF_AREA', values: [{ id: 'USA', name: 'United States' }] },
+                      { id: 'TIME_PERIOD', values: periods },
+                    ],
+                  },
+                },
+              ],
+            },
+          }),
+      },
+      { match: () => true, respond: () => Promise.reject(new Error('unmocked fetch')) },
+    );
+
+    const exact25 = await runToolContract(oecdQueryDataset, {
+      flow_ref: input.flow_ref,
+      key: 'all',
+      stage: true,
+    });
+    expect(exact25.isError).toBeUndefined();
+    expect(exact25.structuredContent).toMatchObject({ row_count: 25 });
+    expect((exact25.structuredContent as { rows: unknown[] }).rows).toHaveLength(25);
+    expect(exact25.structuredContent).not.toHaveProperty('truncated');
+
+    // Spill with stage: true returns <=25 preview rows (0 when a single row exceeds 100k) and truncated: true.
+    respond(true);
+    const spilled = await runToolContract(oecdQueryDataset, { ...input, stage: true });
+    expect(spilled.isError).toBeUndefined();
+    expect(spilled.structuredContent).toMatchObject({
+      row_count: 3,
+      rows: [],
+      truncated: true,
+    });
+
+    // Explicit stage: false on an inline result does not stage.
+    respond(false);
+    const unstaged = await runToolContract(oecdQueryDataset, { ...input, stage: false });
+    expect(unstaged.isError).toBeUndefined();
+    expect(unstaged.structuredContent).not.toHaveProperty('canvas_id');
+    expect(unstaged.structuredContent).not.toHaveProperty('truncated');
+  });
+
+  it('#78: stages a lowercase source component in DuckDB without dropping OECD values', async () => {
+    const payload = {
+      data: {
+        dataSets: [{ observations: { '0:0': [5, 0], '0:1': [6, 1] } }],
+        structures: [
+          {
+            dimensions: {
+              observation: [
+                { id: 'REF_AREA', values: [{ id: 'USA', name: 'United States' }] },
+                { id: 'TIME_PERIOD', values: [{ id: '2021' }, { id: '2022' }] },
+              ],
+            },
+            attributes: {
+              observation: [
+                {
+                  id: 'source',
+                  values: [
+                    { id: 'UNSD', name: 'UNSD' },
+                    { id: 'IMF', name: 'IMF' },
+                  ],
+                },
+              ],
+            },
+          },
+        ],
+      },
+    };
+    http.reset();
+    http.route(
+      { match: /^https:\/\/fake.oecd.test\/data\//, respond: () => Response.json(payload) },
+      { match: () => true, respond: () => Promise.reject(new Error('unmocked fetch')) },
+    );
+
+    const output = await runToolContract(oecdQueryDataset, {
+      flow_ref: input.flow_ref,
+      key: 'all',
+      stage: true,
+    });
+    expect(output.isError).toBeUndefined();
+    const result = output.structuredContent as {
+      canvas_id: string;
+      rows: Record<string, unknown>[];
+      table_name: string;
+    };
+    expect(result.rows.map((r) => r.source)).toEqual(['UNSD', 'IMF']);
+
+    const queried = await runToolContract(oecdDataframeQuery, {
+      canvas_id: result.canvas_id,
+      sql: `SELECT "TIME_PERIOD", "source", "source_code" FROM "${result.table_name}" ORDER BY "TIME_PERIOD"`,
+    });
+    expect(queried.structuredContent).toMatchObject({
+      rows: [
+        { TIME_PERIOD: '2021', source: 'UNSD', source_code: 'UNSD' },
+        { TIME_PERIOD: '2022', source: 'IMF', source_code: 'IMF' },
+      ],
+      row_count: 2,
+    });
+  });
+
+  it('#77: renders HTML and Markdown punctuation in value_text literally through CommonMark', async () => {
+    const html = '<ul><li><a href=https://example.org target=_blank>Act</a></li></ul>';
+    const bullet = '*Acute inpatient care*';
+    const payload = {
+      data: {
+        dataSets: [{ observations: { '0:0': [html], '0:1': [bullet] } }],
+        structures: [
+          {
+            dimensions: {
+              observation: [
+                { id: 'REF_AREA', values: [{ id: 'AUS', name: 'Australia' }] },
+                {
+                  id: 'MEASURE',
+                  values: [
+                    { id: 'M1', name: 'HTML' },
+                    { id: 'M2', name: 'Star' },
+                  ],
+                },
+              ],
+            },
+          },
+        ],
+      },
+    };
+    http.reset();
+    http.route(
+      { match: /^https:\/\/fake.oecd.test\/data\//, respond: () => Response.json(payload) },
+      { match: () => true, respond: () => Promise.reject(new Error('unmocked fetch')) },
+    );
+
+    const output = await runToolContract(oecdQueryDataset, {
+      flow_ref: input.flow_ref,
+      key: 'all',
+    });
+    expect(output.isError).toBeUndefined();
+    const text = textOf(output);
+    expect(text).toContain(html);
+    expect(text).toContain(bullet);
   });
 });

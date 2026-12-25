@@ -8,6 +8,7 @@ import { JsonRpcErrorCode } from '@cyanheads/mcp-ts-core/errors';
 import { upstreamRefusal } from '@/services/oecd-http/oecd-http.js';
 import { UpstreamBudget } from '@/services/oecd-http/upstream-budget.js';
 import {
+  formatFlowRef,
   getStructureService,
   isDataflowNotFound,
   parseFlowRef,
@@ -34,6 +35,12 @@ export const oecdDataflowResource = resource('oecd://dataflow/{agency_id}/{flow_
   output: z.object({
     flow_ref: z.string().describe('Canonical flow reference reconstructed from URI params.'),
     version: z.string().optional().describe('Resolved dataflow edition.'),
+    data_last_updated: z
+      .string()
+      .optional()
+      .describe(
+        'ISO-8601 UTC timestamp of when OECD last updated observations for this edition, from its content constraint (validFrom). Omitted when unavailable.',
+      ),
     name: z
       .string()
       .optional()
@@ -54,8 +61,7 @@ export const oecdDataflowResource = resource('oecd://dataflow/{agency_id}/{flow_
             name: z
               .string()
               .describe(
-                'Concept name for the dimension — e.g. "Reference area" for REF_AREA. ' +
-                  'Repeats the id when no concept name was resolved.',
+                'Concept name for the dimension — e.g. "Reference area" for REF_AREA. Repeats the id when no concept name was resolved.',
               ),
             position: z.number().describe('1-based position in the dot-delimited key.'),
             codelist_ref: z.string().optional().describe('Codelist reference, if any.'),
@@ -88,6 +94,43 @@ export const oecdDataflowResource = resource('oecd://dataflow/{agency_id}/{flow_
       .describe(
         'Dot-delimited key with all segments empty (wildcards). Replace segments with codes from oecd_get_dimension_values.',
       ),
+    default_selection: z
+      .object({
+        key: z
+          .string()
+          .optional()
+          .describe(
+            'Dot-delimited key from the OECD Data Explorer default view. Omitted when the default sets only time or count keywords. Published defaults can name retired or empty codes — verify with oecd_get_dimension_values passing this key.',
+          ),
+        start_period: z
+          .string()
+          .optional()
+          .describe(
+            'Default lower period bound (TIME_PERIOD_START) as published, usable as start_period in oecd_query_dataset.',
+          ),
+        end_period: z
+          .string()
+          .optional()
+          .describe(
+            'Default upper period bound (TIME_PERIOD_END) as published, usable as end_period in oecd_query_dataset.',
+          ),
+        last_n_observations: z
+          .number()
+          .optional()
+          .describe(
+            'Default trailing observation count per series (LASTNOBSERVATIONS), usable as last_n_observations in oecd_query_dataset. Suppressed when end_period is present because OECD applies last-N before end_period.',
+          ),
+        last_n_periods: z
+          .number()
+          .optional()
+          .describe(
+            'Default trailing period count across the dataflow (LASTNPERIODS) from the Data Explorer view; informational only (not a query parameter).',
+          ),
+      })
+      .optional()
+      .describe(
+        'Default Data Explorer selection published in the dataflow DEFAULT annotation. Published defaults can name retired or empty codes — pass key to oecd_get_dimension_values to verify available codes. Omitted when absent or malformed.',
+      ),
     resources: z
       .array(
         z
@@ -103,6 +146,10 @@ export const oecdDataflowResource = resource('oecd://dataflow/{agency_id}/{flow_
       .describe(
         'External resources from the dataflow EXT_RESOURCE annotations. Omitted when none are present.',
       ),
+    notice: z
+      .string()
+      .optional()
+      .describe('Present when the best-effort data last-updated date could not be read.'),
     source: z.literal('OECD').describe('Data source attribution — always "OECD".'),
   }),
   /**
@@ -117,11 +164,9 @@ export const oecdDataflowResource = resource('oecd://dataflow/{agency_id}/{flow_
     {
       reason: 'invalid_flow_ref',
       code: JsonRpcErrorCode.ValidationError,
-      when: 'The agency_id and flow_id segments do not combine into a flow reference in the {agencyID},{dsd_id}@{df_id} or {agencyID},{df_id} format, or flow_id carries a malformed percent-escape.',
+      when: 'The agency_id and flow_id segments do not combine into a flow reference in the {agencyID},{dsd_id}@{df_id} or {agencyID},{df_id} format, or either segment carries a malformed percent-escape.',
       recovery:
-        'Take a flow_ref from oecd_search_datasets and split it on its comma — the part before ' +
-        'is the agency_id segment, the part after is the flow_id segment with @ percent-encoded ' +
-        'as %40, e.g. oecd://dataflow/OECD.SDD.NAD/DSD_NAAG%40DF_NAAG_I.',
+        'Take a flow_ref from oecd_search_datasets (search by the dataflow ID if you only lack the agency) and split it on its comma — the part before is the agency_id segment, the part after is the flow_id segment with @ percent-encoded as %40, e.g. oecd://dataflow/OECD.SDD.NAD/DSD_NAAG%40DF_NAAG_I.',
     },
     {
       reason: 'dataflow_not_found',
@@ -184,10 +229,19 @@ export const oecdDataflowResource = resource('oecd://dataflow/{agency_id}/{flow_
   ],
 
   async handler(params, ctx) {
-    // Decode %40 → @ to reconstruct the canonical flow_id. A malformed escape
-    // (`%ZZ`, a trailing `%`) reaches here as a URIError, which is the same
-    // caller mistake as an unparseable ref and is reported the same way rather
-    // than as an unexplained internal fault.
+    // Decode both URI segments (%20 spaces, %40 → @ in flow_id). A malformed
+    // escape (`%ZZ`, a trailing `%`) reaches here as a URIError, which is the
+    // same caller mistake as an unparseable ref and is reported the same way
+    // rather than as an unexplained internal fault.
+    let decodedAgencyId: string;
+    try {
+      decodedAgencyId = decodeURIComponent(params.agency_id);
+    } catch {
+      throw ctx.fail(
+        'invalid_flow_ref',
+        `agency_id segment "${params.agency_id}" carries a malformed percent-escape`,
+      );
+    }
     let decodedFlowId: string;
     try {
       decodedFlowId = decodeURIComponent(params.flow_id);
@@ -197,22 +251,22 @@ export const oecdDataflowResource = resource('oecd://dataflow/{agency_id}/{flow_
         `flow_id segment "${params.flow_id}" carries a malformed percent-escape`,
       );
     }
-    const flowRef = `${params.agency_id},${decodedFlowId}`;
-
-    const parts = parseFlowRef(flowRef);
+    const parts = parseFlowRef(`${decodedAgencyId},${decodedFlowId}`);
     if (!parts) {
       throw ctx.fail(
         'invalid_flow_ref',
-        `URI segments "${params.agency_id}" and "${params.flow_id}" do not combine into a flow ` +
-          'reference in the expected {agencyID},{dsd_id}@{df_id} or {agencyID},{df_id} format',
+        `URI segments "${params.agency_id}" and "${params.flow_id}" do not combine into a flow reference in the expected {agencyID},{dsd_id}@{df_id} or {agencyID},{df_id} format`,
       );
     }
+    const flowRef = formatFlowRef(parts);
 
     ctx.log.info('Fetching dataflow resource', { flowRef });
 
+    const budget = new UpstreamBudget(ctx.signal);
+    const service = getStructureService();
     let dsd: OecdDataStructure;
     try {
-      dsd = await getStructureService().fetchDataStructure(new UpstreamBudget(ctx.signal), flowRef);
+      dsd = await service.fetchDataStructure(budget, flowRef);
     } catch (err) {
       if (isDataflowNotFound(err as Error)) {
         throw ctx.fail('dataflow_not_found', `Dataflow not found: ${flowRef}`, undefined, {
@@ -230,11 +284,45 @@ export const oecdDataflowResource = resource('oecd://dataflow/{agency_id}/{flow_
       throw ctx.fail('dataflow_not_found', `Dataflow ${flowRef} returned no dimensions`);
     }
 
+    const lastUpdatedOutcome =
+      dsd.version === undefined
+        ? undefined
+        : await service.fetchDataLastUpdated(
+            budget.within(1500),
+            dsd.canonicalFlowRef ?? flowRef,
+            dsd.version,
+            dsd.dataRoot,
+          );
+    const dataLastUpdated =
+      lastUpdatedOutcome?.kind === 'read' ? lastUpdatedOutcome.lastUpdated : undefined;
+    const notice =
+      lastUpdatedOutcome?.kind === 'failed'
+        ? 'The data last-updated date could not be read. Read again to check it.'
+        : undefined;
+
     const keyExample = dsd.dimensions.map(() => '').join('.');
+    const defaultSelection = dsd.defaultSelection
+      ? {
+          ...(dsd.defaultSelection.key !== undefined ? { key: dsd.defaultSelection.key } : {}),
+          ...(dsd.defaultSelection.startPeriod !== undefined
+            ? { start_period: dsd.defaultSelection.startPeriod }
+            : {}),
+          ...(dsd.defaultSelection.endPeriod !== undefined
+            ? { end_period: dsd.defaultSelection.endPeriod }
+            : {}),
+          ...(dsd.defaultSelection.lastNObservations !== undefined
+            ? { last_n_observations: dsd.defaultSelection.lastNObservations }
+            : {}),
+          ...(dsd.defaultSelection.lastNPeriods !== undefined
+            ? { last_n_periods: dsd.defaultSelection.lastNPeriods }
+            : {}),
+        }
+      : undefined;
 
     return {
       flow_ref: flowRef,
       ...(dsd.version === undefined ? {} : { version: dsd.version }),
+      ...(dataLastUpdated === undefined ? {} : { data_last_updated: dataLastUpdated }),
       ...(dsd.name !== undefined ? { name: dsd.name } : {}),
       ...(dsd.description !== undefined ? { description: dsd.description } : {}),
       dimensions: dsd.dimensions.map((d) => ({
@@ -251,10 +339,12 @@ export const oecdDataflowResource = resource('oecd://dataflow/{agency_id}/{flow_
           }
         : undefined,
       key_example: keyExample,
+      ...(defaultSelection !== undefined ? { default_selection: defaultSelection } : {}),
       ...(dsd.conceptLookupFailedFor
         ? { concept_lookup_failed_for: dsd.conceptLookupFailedFor }
         : {}),
       ...(dsd.resources !== undefined ? { resources: dsd.resources } : {}),
+      ...(notice !== undefined ? { notice } : {}),
       source: 'OECD' as const,
     };
   },

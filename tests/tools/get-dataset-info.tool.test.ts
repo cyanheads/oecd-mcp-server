@@ -709,6 +709,10 @@ describe('oecdGetDatasetInfo dimension names', () => {
         { match: REFERENCE_URL, respond: () => Response.json(response) },
         { match: SCHEME_URL, respond: () => Response.json(CONCEPT_SCHEME_RESPONSE) },
         {
+          match: `${FAKE_BASE}/contentconstraint/OECD.SDD.NAD/CR_A_DSD_NAMAIN1%40DF_QNA_EXPENDITURE_GROWTH_OECD/1.1?detail=allstubs`,
+          respond: noResultsFound,
+        },
+        {
           match: REFERENCE_URL.replace(/\?.*$/, '/all'),
           respond: () =>
             listOK
@@ -733,11 +737,17 @@ describe('oecdGetDatasetInfo dimension names', () => {
       expect(result.content[0]).toMatchObject({ text: expect.stringContaining('Edition: 1.1') });
       if (listOK) {
         expect(result.structuredContent).toMatchObject({ published_versions: ['1.0', '1.1'] });
+        expect(result.structuredContent).not.toHaveProperty('notice');
         expect(result.content[0]).toMatchObject({
           text: expect.stringContaining('Published editions: 1.0, 1.1'),
         });
       } else {
+        const expectedNotice =
+          'Published editions could not be read, so earlier editions may exist. Call again to list them.';
         expect(result.structuredContent).not.toHaveProperty('published_versions');
+        expect(result.structuredContent).toMatchObject({ notice: expectedNotice });
+        const allText = result.content.map((b) => (b as { text?: string }).text ?? '').join('\n');
+        expect(allText).toContain(expectedNotice);
       }
     },
   );
@@ -799,6 +809,10 @@ describe('oecdGetDatasetInfo dimension names', () => {
         respond: () => Response.json(CONCEPT_SCHEME_RESPONSE),
       },
       { match: REFERENCE_URL.replace(/\?.*$/, '/all'), respond: noResultsFound },
+      {
+        match: `${FAKE_BASE}/contentconstraint/OECD.SDD.NAD/CR_A_DSD_NAMAIN1%40DF_QNA_EXPENDITURE_GROWTH_OECD/1.1?detail=allstubs`,
+        respond: noResultsFound,
+      },
     );
     const result = await runToolContract(oecdGetDatasetInfo, {
       flow_ref: NAMAIN_FLOW_REF,
@@ -845,6 +859,178 @@ describe('oecdGetDatasetInfo dimension names', () => {
     expect(oecdGetDatasetInfo.format!(result)[0]).toMatchObject({
       text: expect.stringContaining('Concept-name lookup failed for TIME_PERIOD.'),
     });
+  });
+
+  it('runs editions and data_last_updated concurrently, combines notices when both fail, and renders format parity', async () => {
+    const constraintUrl = `${FAKE_BASE}/contentconstraint/OECD.SDD.NAD/CR_A_DSD_NAMAIN1%40DF_QNA_EXPENDITURE_GROWTH_OECD/1.1?detail=allstubs`;
+    const versionsUrl = REFERENCE_URL.replace(/\?.*$/, '/all');
+    const response = {
+      data: {
+        dataStructures: NAMELESS_DSD_RESPONSE.data.dataStructures,
+        dataflows: [
+          {
+            agencyID: 'OECD.SDD.NAD',
+            id: 'DSD_NAMAIN1@DF_QNA_EXPENDITURE_GROWTH_OECD',
+            version: '1.1',
+            annotations: [
+              {
+                type: 'DEFAULT',
+                title: 'INSTR_ASSET=EXP_HEALTH,ADJUSTMENT=_T,TIME_PERIOD_START=2015,LASTNPERIODS=5',
+              },
+            ],
+          },
+        ],
+      },
+    };
+
+    http.route(
+      { match: REFERENCE_URL, respond: () => Response.json(response) },
+      { match: SCHEME_URL, respond: () => Response.json(CONCEPT_SCHEME_RESPONSE) },
+      {
+        match: versionsUrl,
+        respond: () =>
+          Response.json({
+            data: { dataflows: [{ ...response.data.dataflows[0], version: '1.1' }] },
+          }),
+      },
+      {
+        match: constraintUrl,
+        respond: () =>
+          Response.json({
+            data: { contentConstraints: [{ validFrom: '2026-12-24T02:05:44Z' }] },
+          }),
+      },
+    );
+
+    const ok = await runToolContract(oecdGetDatasetInfo, { flow_ref: NAMAIN_FLOW_REF });
+    expect(ok.isError).toBeFalsy();
+    expect(ok.structuredContent).toMatchObject({
+      version: '1.1',
+      data_last_updated: '2026-12-24T02:05:44Z',
+      published_versions: ['1.1'],
+      default_selection: {
+        key: 'EXP_HEALTH._T',
+        start_period: '2015',
+        last_n_periods: 5,
+      },
+    });
+    expect(ok.structuredContent).not.toHaveProperty('notice');
+    const okText = (ok.content[0] as { text: string }).text;
+    expect(okText).toContain('Edition: 1.1 (data last updated: 2026-12-24T02:05:44Z)');
+    // Verify CommonMark round-trip of underscores inside default_selection.
+    const md = new MarkdownIt({ html: true });
+    const inline = md.parse(okText, {}).flatMap((t) => t.children ?? []);
+    expect(inline.some((t) => t.type === 'em_open')).toBe(false);
+    const plain = inline.map((t) => (t.type === 'text' ? t.content : '')).join('');
+    expect(plain).toContain('key=EXP_HEALTH._T');
+    expect(plain).toContain('start_period=2015');
+    expect(plain).toContain('last_n_periods=5');
+
+    // Both enrichments fail → single combined notice on both surfaces.
+    initStructureService();
+    http.reset();
+    http.route(
+      { match: REFERENCE_URL, respond: () => Response.json(response) },
+      { match: SCHEME_URL, respond: () => Response.json(CONCEPT_SCHEME_RESPONSE) },
+      { match: versionsUrl, respond: () => new Response('Busy', { status: 503 }) },
+      { match: constraintUrl, respond: () => new Response('Busy', { status: 503 }) },
+    );
+
+    const bothFailed = await runToolContract(oecdGetDatasetInfo, { flow_ref: NAMAIN_FLOW_REF });
+    expect(bothFailed.isError).toBeFalsy();
+    const expectedCombined =
+      'Published editions could not be read, so earlier editions may exist. Call again to list them. The data last-updated date could not be read. Call again to check it.';
+    expect(bothFailed.structuredContent).toMatchObject({
+      version: '1.1',
+      notice: expectedCombined,
+    });
+    expect(bothFailed.structuredContent).not.toHaveProperty('published_versions');
+    expect(bothFailed.structuredContent).not.toHaveProperty('data_last_updated');
+    const combinedText = bothFailed.content
+      .map((b) => (b as { text?: string }).text ?? '')
+      .join('\n');
+    expect(combinedText).toContain(expectedCombined);
+  });
+
+  it('trims flow_ref and version, and uses canonicalFlowRef for follow-up enrichments on lowercase flow_ref', async () => {
+    const lowerRefUrl = `${FAKE_BASE}/dataflow/oecd.sdd.nad/dsd_namain1@df_qna_expenditure_growth_oecd/1.1?references=datastructure`;
+    const canonicalVersionsUrl = REFERENCE_URL.replace(/\?.*$/, '/all');
+    const canonicalConstraintUrl = `${FAKE_BASE}/contentconstraint/OECD.SDD.NAD/CR_A_DSD_NAMAIN1%40DF_QNA_EXPENDITURE_GROWTH_OECD/1.1?detail=allstubs`;
+    const response = {
+      data: {
+        dataStructures: NAMELESS_DSD_RESPONSE.data.dataStructures,
+        dataflows: [
+          {
+            agencyID: 'OECD.SDD.NAD',
+            id: 'DSD_NAMAIN1@DF_QNA_EXPENDITURE_GROWTH_OECD',
+            version: '1.1',
+          },
+        ],
+      },
+    };
+    http.route(
+      { match: lowerRefUrl, respond: () => Response.json(response) },
+      { match: SCHEME_URL, respond: () => Response.json(CONCEPT_SCHEME_RESPONSE) },
+      {
+        match: canonicalVersionsUrl,
+        respond: () =>
+          Response.json({
+            data: {
+              dataflows: [
+                { ...response.data.dataflows[0], version: '1.0' },
+                response.data.dataflows[0],
+              ],
+            },
+          }),
+      },
+      {
+        match: canonicalConstraintUrl,
+        respond: () =>
+          Response.json({
+            data: { contentConstraints: [{ validFrom: '2026-12-24T02:05:44Z' }] },
+          }),
+      },
+    );
+
+    const result = await runToolContract(oecdGetDatasetInfo, {
+      flow_ref: ' oecd.sdd.nad , dsd_namain1@df_qna_expenditure_growth_oecd ',
+      version: ' 1.1 ',
+    });
+    expect(result.isError).toBeFalsy();
+    expect(result.structuredContent).toMatchObject({
+      flow_ref: 'oecd.sdd.nad,dsd_namain1@df_qna_expenditure_growth_oecd',
+      version: '1.1',
+      published_versions: ['1.0', '1.1'],
+      data_last_updated: '2026-12-24T02:05:44Z',
+    });
+    expect(http.calls.map((c) => c.request.url)).toContain(canonicalVersionsUrl);
+    expect(http.calls.map((c) => c.request.url)).toContain(canonicalConstraintUrl);
+  });
+
+  it('renders all default_selection fields in format() and advertises pinned invalid_flow_ref recovery', () => {
+    const blocks = oecdGetDatasetInfo.format!({
+      flow_ref: NAMAIN_FLOW_REF,
+      version: '1.1',
+      data_last_updated: '2026-12-24T02:05:44Z',
+      dimensions: [{ id: 'FREQ', name: 'Frequency', position: 1 }],
+      key_example: '.',
+      default_selection: {
+        key: 'A',
+        start_period: '2015',
+        end_period: '2024',
+        last_n_observations: 3,
+        last_n_periods: 5,
+      },
+      source: 'OECD',
+    });
+    const text = (blocks[0] as { text: string }).text;
+    expect(text).toContain('Edition: 1.1 (data last updated: 2026-12-24T02:05:44Z)');
+    expect(text).toContain(
+      '**Default selection:** key=A, start_period=2015, end_period=2024, last_n_observations=3, last_n_periods=5',
+    );
+    expect(declaredRecovery(oecdGetDatasetInfo, 'invalid_flow_ref')).toBe(
+      'Obtain valid flow_ref values from oecd_search_datasets — search by the dataflow ID if you only lack the agency — and pass one unchanged, e.g. "OECD.SDD.NAD,DSD_NAAG@DF_NAAG_I".',
+    );
   });
 });
 
