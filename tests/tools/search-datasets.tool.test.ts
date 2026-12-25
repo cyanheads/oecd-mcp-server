@@ -1198,3 +1198,478 @@ describe('oecdSearchDatasets catalog and agency listing (optional query)', () =>
     expect(text).toContain(`- **${RPP}** (matched_in: description)`);
   });
 });
+
+// ── Text folding, quotes, internal hyphen, and empty-after-folding (#80) ──────
+
+describe('oecdSearchDatasets text folding and query normalization (#80)', () => {
+  const FOLD_CATALOG = {
+    data: {
+      dataflows: [
+        catalogFlow(
+          'OECD.ECO.MPD',
+          'DSD_AN_HOUSE_PRICES@DF_HOUSE_PRICES',
+          'Analytical house prices indicators',
+          'Residential property prices across OECD economies.',
+        ),
+        catalogFlow(
+          'OECD.SDD.TPS',
+          'DSD_TURKEY@DF_TURKIYE',
+          'Türkiye economic indicators',
+          'Key macro indicators for Türkiye and Côte d’Ivoire.',
+        ),
+        catalogFlow(
+          'OECD.ELS.HD',
+          'DSD_COVID@DF_COVID19',
+          'COVID-19 health indicators',
+          'Tracking COVID\u201119 outcomes and People’s Republic comparisons.',
+        ),
+        catalogFlow(
+          'OECD.SDD.NAD',
+          'DSD_NON_OECD@DF_NON_OECD',
+          'Non-OECD economies trade',
+          'Merchandise trade for Non-OECD economies.',
+        ),
+        catalogFlow(
+          'OECD.SDD.NAD',
+          'DSD_SPLIT_NON@DF_SPLIT_NON',
+          'Non member OECD economies',
+          'Countries outside the OECD grouping.',
+        ),
+        catalogFlow(
+          'OECD.GOV.GIP',
+          'DSD_GREEN@DF_GREEN',
+          'Green budgeting\u00A0indexes',
+          'Budgeting practices across OECD members.',
+        ),
+      ],
+    },
+  };
+
+  beforeEach(() => {
+    vi.restoreAllMocks();
+    process.env.OECD_BASE_URL = FAKE_BASE;
+    process.env.OECD_TIMEOUT_MS = '5000';
+    initStructureService();
+    stubFetchJson(FOLD_CATALOG);
+  });
+
+  it('matches unaccented, curly-apostrophe, dash-variant, and NBSP queries while preserving OECD spelling', async () => {
+    const turkiye = await runToolContract(oecdSearchDatasets, { query: 'Turkiye' });
+    expect(turkiye.isError).toBeFalsy();
+    expect(turkiye.structuredContent).toMatchObject({
+      dataflows: [
+        { flow_ref: 'OECD.SDD.TPS,DSD_TURKEY@DF_TURKIYE', name: 'Türkiye economic indicators' },
+      ],
+      total_matches: 1,
+    });
+    const turkiyeText = turkiye.content.map((b) => (b as { text?: string }).text ?? '').join('\n');
+    expect(turkiyeText).toContain('Türkiye economic indicators');
+
+    const cote = await runToolContract(oecdSearchDatasets, { query: "Cote d'Ivoire" });
+    expect(cote.structuredContent).toMatchObject({
+      dataflows: [{ flow_ref: 'OECD.SDD.TPS,DSD_TURKEY@DF_TURKIYE', matched_in: 'description' }],
+    });
+
+    const peoples = await runToolContract(oecdSearchDatasets, { query: "people's republic" });
+    expect(peoples.structuredContent).toMatchObject({
+      dataflows: [{ flow_ref: 'OECD.ELS.HD,DSD_COVID@DF_COVID19', matched_in: 'description' }],
+    });
+
+    const covidEnDash = await runToolContract(oecdSearchDatasets, { query: 'covid–19' });
+    expect(covidEnDash.structuredContent).toMatchObject({
+      dataflows: [{ flow_ref: 'OECD.ELS.HD,DSD_COVID@DF_COVID19', matched_in: 'both' }],
+    });
+
+    const nbsp = await runToolContract(oecdSearchDatasets, { query: 'budgeting indexes' });
+    expect(nbsp.structuredContent).toMatchObject({
+      dataflows: [{ flow_ref: 'OECD.GOV.GIP,DSD_GREEN@DF_GREEN', matched_in: 'name' }],
+    });
+
+    const apostropheLed = await runToolContract(oecdSearchDatasets, { query: '’s' });
+    expect(apostropheLed.structuredContent).toMatchObject({
+      dataflows: [{ flow_ref: 'OECD.ELS.HD,DSD_COVID@DF_COVID19', matched_in: 'description' }],
+    });
+  });
+
+  it('strips straight and curly outer double quotes from search tokens', async () => {
+    for (const query of ['"house prices"', '“house prices”']) {
+      const result = await runToolContract(oecdSearchDatasets, { query });
+      expect(result.isError).toBeFalsy();
+      expect(result.structuredContent).toMatchObject({
+        dataflows: [{ flow_ref: HOUSE_PRICES, matched_in: 'name' }],
+        total_matches: 1,
+      });
+    }
+  });
+
+  it('matches an internal hyphen against a space adjacently without splitting the token', async () => {
+    const housePrices = await runToolContract(oecdSearchDatasets, { query: 'house-prices' });
+    expect(housePrices.isError).toBeFalsy();
+    expect(housePrices.structuredContent).toMatchObject({
+      dataflows: [{ flow_ref: HOUSE_PRICES, matched_in: 'name' }],
+      total_matches: 1,
+    });
+
+    const nonOecd = await runToolContract(oecdSearchDatasets, { query: 'non-oecd' });
+    expect(nonOecd.isError).toBeFalsy();
+    expect(nonOecd.structuredContent).toMatchObject({
+      dataflows: [{ flow_ref: 'OECD.SDD.NAD,DSD_NON_OECD@DF_NON_OECD', matched_in: 'both' }],
+      total_matches: 1,
+    });
+  });
+
+  it.each(['""', '"""', '“”', '\u0301', '"\u0301"'])(
+    'fails no_match when non-blank query %j folds to zero tokens instead of listing the catalog',
+    async (query) => {
+      const { error } = await toolWireFailure(oecdSearchDatasets, { query });
+
+      expect(error).toMatchObject({
+        code: JsonRpcErrorCode.NotFound,
+        data: { reason: 'no_match' },
+      });
+      expect(error.message).toContain('No dataflows matched');
+    },
+  );
+});
+
+// ── Name-tier ranking by uncovered words (#75) ────────────────────────────────
+
+describe('oecdSearchDatasets name-tier uncovered-word ranking (#75)', () => {
+  const UNEMPLOYMENT_CATALOG = {
+    data: {
+      dataflows: [
+        catalogFlow(
+          'OECD.CFE.EDS',
+          'DSD_LA_LABOUR_DDOWN@DF_LABOUR_RATES_DDOWN',
+          'Unemployment rates of tertiary-educated adults, by field of study, age group and gender',
+          'Longer name-tier match that appears first in catalog order.',
+        ),
+        catalogFlow(
+          'OECD.ELS.JAI',
+          'DSD_TAXBEN_NRR@DF_NRR',
+          'Net replacement rate in unemployment',
+          'Three uncovered words in the name.',
+        ),
+        catalogFlow(
+          'OECD.ELS.JAI',
+          'DSD_TAXBEN_TIE@DF_TIE',
+          'Tax rate in unemployment benefits',
+          'Tied with DF_NRR at three uncovered words, appears later in catalog.',
+        ),
+        catalogFlow(
+          'OECD.SDD.TPS',
+          'DSD_LFS@DF_SPLIT',
+          'Unemployment indicators',
+          'Headline rate series across OECD economies.',
+        ),
+        catalogFlow(
+          'OECD.SDD.TPS',
+          'DSD_LFS@DF_DESC_ONLY',
+          'Labour market overview',
+          'Monthly unemployment rate across OECD economies.',
+        ),
+        catalogFlow(
+          'OECD.SDD.TPS',
+          'DSD_LFS@DF_IALFS_UNE_M',
+          'Monthly unemployment rates',
+          'Headline monthly harmonised unemployment rates.',
+        ),
+      ],
+    },
+  };
+
+  beforeEach(() => {
+    vi.restoreAllMocks();
+    process.env.OECD_BASE_URL = FAKE_BASE;
+    process.env.OECD_TIMEOUT_MS = '5000';
+    initStructureService();
+    stubFetchJson(UNEMPLOYMENT_CATALOG);
+  });
+
+  it('ranks name-tier matches by fewest uncovered words with catalog order breaking ties, keeping lower tiers behind', async () => {
+    const result = await runToolContract(oecdSearchDatasets, { query: 'unemployment rate' });
+
+    expect(result.isError).toBeFalsy();
+    const structured = result.structuredContent as {
+      dataflows: Array<{ flow_ref: string; matched_in?: string }>;
+      total_matches: number;
+    };
+    expect(structured.total_matches).toBe(6);
+    expect(structured.dataflows.map((d) => [d.flow_ref, d.matched_in])).toEqual([
+      ['OECD.SDD.TPS,DSD_LFS@DF_IALFS_UNE_M', 'both'],
+      ['OECD.ELS.JAI,DSD_TAXBEN_NRR@DF_NRR', 'name'],
+      ['OECD.ELS.JAI,DSD_TAXBEN_TIE@DF_TIE', 'name'],
+      ['OECD.CFE.EDS,DSD_LA_LABOUR_DDOWN@DF_LABOUR_RATES_DDOWN', 'name'],
+      ['OECD.SDD.TPS,DSD_LFS@DF_SPLIT', 'both'],
+      ['OECD.SDD.TPS,DSD_LFS@DF_DESC_ONLY', 'description'],
+    ]);
+
+    const text = result.content.map((b) => (b as { text?: string }).text ?? '').join('\n');
+    const positions = structured.dataflows.map((d) => text.indexOf(d.flow_ref));
+    expect(positions.every((p) => p >= 0)).toBe(true);
+    expect([...positions].sort((a, b) => a - b)).toEqual(positions);
+  });
+
+  it('reproduces the uncovered-word ranking identically across paged offset windows on both surfaces', async () => {
+    const page = await runToolContract(oecdSearchDatasets, {
+      query: 'unemployment rate',
+      limit: 2,
+      offset: 1,
+    });
+
+    expect(page.isError).toBeFalsy();
+    const structured = page.structuredContent as {
+      dataflows: Array<{ flow_ref: string; matched_in?: string }>;
+      total_matches: number;
+      totalCount?: number;
+    };
+    expect(structured.total_matches).toBe(6);
+    expect(structured.totalCount).toBe(6);
+    expect(structured.dataflows.map((d) => d.flow_ref)).toEqual([
+      'OECD.ELS.JAI,DSD_TAXBEN_NRR@DF_NRR',
+      'OECD.ELS.JAI,DSD_TAXBEN_TIE@DF_TIE',
+    ]);
+    const text = page.content.map((b) => (b as { text?: string }).text ?? '').join('\n');
+    expect(text.indexOf('DF_NRR')).toBeLessThan(text.indexOf('DF_TIE'));
+  });
+
+  it('handles repeated words, duplicate tokens, and multi-word tokens in name-tier ranking', async () => {
+    stubFetchJson({
+      data: {
+        dataflows: [
+          catalogFlow('OECD.STI.STP', 'DSD_RD@DF_LONG', 'Business enterprise R&D expenditure'),
+          catalogFlow('OECD.STI.STP', 'DSD_RD@DF_SHORT', 'R&D indicators'),
+        ],
+      },
+    });
+
+    const result = await runToolContract(oecdSearchDatasets, { query: 'R&D r&d' });
+    expect(
+      (result.structuredContent as { dataflows: Array<{ flow_ref: string }> }).dataflows.map(
+        (d) => d.flow_ref,
+      ),
+    ).toEqual(['OECD.STI.STP,DSD_RD@DF_SHORT', 'OECD.STI.STP,DSD_RD@DF_LONG']);
+  });
+});
+
+// ── Exact dataflow ID lookup (#87) and agency_id trimming (#83) ───────────────
+
+describe('oecdSearchDatasets exact ID lookup (#87) and agency_id trimming (#83)', () => {
+  const ID_CATALOG = {
+    data: {
+      dataflows: [
+        catalogFlow(
+          'OECD.SDD.TPS',
+          'DSD_LFS@DF_IALFS_UNE_M',
+          'Monthly unemployment rates',
+          'Harmonised monthly unemployment rates.',
+        ),
+        {
+          agencyID: 'OECD.TAD.ARP',
+          id: 'DF_AEI2024_DASHBOARD',
+          structure:
+            'urn:sdmx:org.sdmx.infomodel.datastructure.DataStructure=OECD.TAD.ARP:DSD_AEI(1.0)',
+          name: 'Agri-Environmental Indicators 2024 Dashboard',
+          annotations: [],
+        },
+        catalogFlow('OECD.CFE.RDG', 'DSD_DASHBOARD@DEBT', 'Subnational government debt'),
+        catalogFlow('OECD.SDD.NAD', 'DSD_DEBT@DF_GOV_DEBT', 'Central government debt'),
+        catalogFlow('OECD.ENV.EPI', 'DSD_A@DF_ALL', 'Environmental dataflow all'),
+        catalogFlow('OECD.STI.PIE', 'DSD_B@DF_ALL', 'Science dataflow all'),
+        catalogFlow('OECD.ELS.HD', 'DSD_C@DF_ALL', 'Health dataflow all'),
+      ],
+    },
+  };
+
+  const http = createFetchMock();
+
+  beforeEach(() => {
+    http.reset();
+    http.install();
+    process.env.OECD_BASE_URL = FAKE_BASE;
+    process.env.OECD_TIMEOUT_MS = '5000';
+    initStructureService();
+    http.route(
+      {
+        match: `${FAKE_BASE}/dataflow/OECD.SDD.TPS`,
+        respond: () =>
+          Response.json({
+            data: {
+              dataflows: ID_CATALOG.data.dataflows.filter((d) => d.agencyID === 'OECD.SDD.TPS'),
+            },
+          }),
+      },
+      {
+        match: `${FAKE_BASE}/dataflow/OECD.ENV.EPI`,
+        respond: () =>
+          Response.json({
+            data: {
+              dataflows: ID_CATALOG.data.dataflows.filter((d) => d.agencyID === 'OECD.ENV.EPI'),
+            },
+          }),
+      },
+      { match: `${FAKE_BASE}/dataflow`, respond: () => Response.json(ID_CATALOG) },
+    );
+  });
+
+  afterEach(() => {
+    http.restore();
+  });
+
+  it.each([
+    [
+      'full combined flow_ref (mixed case + spaces)',
+      '  oecd.sdd.tps,dsd_lfs@df_ialfs_une_m  ',
+      'OECD.SDD.TPS,DSD_LFS@DF_IALFS_UNE_M',
+    ],
+    [
+      'full bare flow_ref',
+      'OECD.TAD.ARP,DF_AEI2024_DASHBOARD',
+      'OECD.TAD.ARP,DF_AEI2024_DASHBOARD',
+    ],
+    ['combined dsd_id@df_id', 'DSD_LFS@DF_IALFS_UNE_M', 'OECD.SDD.TPS,DSD_LFS@DF_IALFS_UNE_M'],
+    ['df_id containing underscore', 'df_ialfs_une_m', 'OECD.SDD.TPS,DSD_LFS@DF_IALFS_UNE_M'],
+    [
+      'bare df_id containing underscore',
+      'df_aei2024_dashboard',
+      'OECD.TAD.ARP,DF_AEI2024_DASHBOARD',
+    ],
+  ])(
+    'returns exact match in catalog order without matched_in for %s',
+    async (_label, query, expectedRef) => {
+      const result = await runToolContract(oecdSearchDatasets, { query });
+
+      expect(result.isError).toBeFalsy();
+      const structured = result.structuredContent as {
+        dataflows: Array<Record<string, unknown>>;
+        total_matches: number;
+      };
+      expect(structured.total_matches).toBe(1);
+      expect(structured.dataflows[0]?.flow_ref).toBe(expectedRef);
+      expect(structured.dataflows[0]).not.toHaveProperty('matched_in');
+      const text = result.content.map((b) => (b as { text?: string }).text ?? '').join('\n');
+      expect(text).toContain(expectedRef);
+      expect(text).not.toContain('matched_in');
+    },
+  );
+
+  it('returns all shared df_id matches in catalog order with pagination and totalCount', async () => {
+    const result = await runToolContract(oecdSearchDatasets, {
+      query: 'DF_ALL',
+      limit: 2,
+      offset: 1,
+    });
+
+    expect(result.isError).toBeFalsy();
+    const structured = result.structuredContent as {
+      dataflows: Array<{ flow_ref: string; matched_in?: string }>;
+      result_count: number;
+      total_matches: number;
+      totalCount?: number;
+    };
+    expect(structured).toMatchObject({ result_count: 2, total_matches: 3 });
+    expect(structured.totalCount).toBeUndefined();
+    expect(structured.dataflows.map((d) => d.flow_ref)).toEqual([
+      'OECD.STI.PIE,DSD_B@DF_ALL',
+      'OECD.ELS.HD,DSD_C@DF_ALL',
+    ]);
+    for (const df of structured.dataflows) {
+      expect(df).not.toHaveProperty('matched_in');
+    }
+
+    const firstPage = await runToolContract(oecdSearchDatasets, {
+      query: 'DF_ALL',
+      limit: 1,
+      offset: 0,
+    });
+    expect(firstPage.structuredContent).toMatchObject({ total_matches: 3, totalCount: 3 });
+  });
+
+  it('scopes ID lookup by agency_id and falls through to normal search on miss', async () => {
+    const scoped = await runToolContract(oecdSearchDatasets, {
+      query: 'DF_ALL',
+      agency_id: 'OECD.ENV.EPI',
+    });
+    expect(scoped.isError).toBeFalsy();
+    expect(scoped.structuredContent).toMatchObject({
+      dataflows: [{ flow_ref: 'OECD.ENV.EPI,DSD_A@DF_ALL' }],
+      total_matches: 1,
+    });
+
+    const wrongAgency = await toolWireFailure(oecdSearchDatasets, {
+      query: 'DSD_LFS@DF_IALFS_UNE_M',
+      agency_id: 'OECD.ENV.EPI',
+    });
+    expect(wrongAgency.error).toMatchObject({
+      code: JsonRpcErrorCode.NotFound,
+      data: { reason: 'no_match' },
+    });
+
+    const unknownId = await toolWireFailure(oecdSearchDatasets, {
+      query: 'DSD_UNKNOWN@DF_UNKNOWN',
+    });
+    expect(unknownId.error).toMatchObject({
+      code: JsonRpcErrorCode.NotFound,
+      data: { reason: 'no_match' },
+    });
+  });
+
+  it('keeps ordinary word-start matching for df_id without underscore, partial IDs, and mixed queries', async () => {
+    const debt = await runToolContract(oecdSearchDatasets, { query: 'debt' });
+    expect(debt.isError).toBeFalsy();
+    const structured = debt.structuredContent as {
+      dataflows: Array<{ flow_ref: string; matched_in?: string }>;
+      total_matches: number;
+    };
+    expect(structured.total_matches).toBe(2);
+    expect(structured.dataflows.every((d) => d.matched_in === 'name')).toBe(true);
+
+    const partial = await toolWireFailure(oecdSearchDatasets, { query: 'IALFS' });
+    expect(partial.error).toMatchObject({
+      code: JsonRpcErrorCode.NotFound,
+      data: { reason: 'no_match' },
+    });
+
+    const mixed = await toolWireFailure(oecdSearchDatasets, {
+      query: 'DF_IALFS_UNE_M unemployment',
+    });
+    expect(mixed.error).toMatchObject({
+      code: JsonRpcErrorCode.NotFound,
+      data: { reason: 'no_match' },
+    });
+  });
+
+  it('trims surrounding whitespace on agency_id (#83)', async () => {
+    const trimmed = await runToolContract(oecdSearchDatasets, {
+      query: 'unemployment',
+      agency_id: '  OECD.SDD.TPS  ',
+    });
+    expect(trimmed.isError).toBeFalsy();
+    expect(http.calls.map((c) => c.request.url)).toEqual([`${FAKE_BASE}/dataflow/OECD.SDD.TPS`]);
+    expect(trimmed.structuredContent).toMatchObject({
+      dataflows: [{ flow_ref: 'OECD.SDD.TPS,DSD_LFS@DF_IALFS_UNE_M' }],
+    });
+  });
+
+  it('treats whitespace-only agency_id as unset (#83)', async () => {
+    const blankAgency = await runToolContract(oecdSearchDatasets, {
+      query: 'debt',
+      agency_id: '   \t ',
+    });
+    expect(blankAgency.isError).toBeFalsy();
+    expect(http.calls.map((c) => c.request.url)).toEqual([`${FAKE_BASE}/dataflow`]);
+    expect(blankAgency.structuredContent).toMatchObject({ total_matches: 2 });
+  });
+
+  it('still rejects agency_id with internal spaces before hitting the network (#83)', async () => {
+    const internalSpace = await toolWireError(oecdSearchDatasets, {
+      query: 'debt',
+      agency_id: 'OECD.SDD TPS',
+    });
+    expect(internalSpace).toMatchObject({
+      code: JsonRpcErrorCode.NotFound,
+      data: { reason: 'agency_not_found' },
+    });
+    expect(http.calls).toHaveLength(0);
+  });
+});
