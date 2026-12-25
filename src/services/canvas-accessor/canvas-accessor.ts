@@ -3,7 +3,18 @@
  * @module services/canvas-accessor/canvas-accessor
  */
 
-import type { DataCanvas } from '@cyanheads/mcp-ts-core/canvas';
+import { z } from '@cyanheads/mcp-ts-core';
+import { CanvasIdSchema, type DataCanvas } from '@cyanheads/mcp-ts-core/canvas';
+
+/**
+ * Canvas ID input schema that trims surrounding whitespace before validating
+ * the 10-character identifier pattern, while preserving the advertised
+ * `{ type: "string", pattern: "^[A-Za-z0-9_-]{10}$" }` JSON Schema.
+ */
+export const trimmedCanvasIdSchema = z.preprocess(
+  (v) => (typeof v === 'string' ? v.trim() : v),
+  CanvasIdSchema,
+);
 
 let _canvas: DataCanvas | undefined;
 

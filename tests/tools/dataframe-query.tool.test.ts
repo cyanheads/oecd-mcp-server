@@ -29,7 +29,7 @@ import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } 
 import { getServerConfig } from '@/config/server-config.js';
 import { oecdDataframeQuery } from '@/mcp-server/tools/definitions/dataframe-query.tool.js';
 import { setCanvas } from '@/services/canvas-accessor/canvas-accessor.js';
-import { declaredRecovery, toolWireError } from '../helpers/error-contract.js';
+import { declaredRecovery, toolWireError, toolWireFailure } from '../helpers/error-contract.js';
 
 type Row = Record<string, unknown>;
 type ToolResult = Awaited<ReturnType<typeof runToolContract>>;
@@ -957,6 +957,67 @@ describe('oecdDataframeQuery against a real canvas', () => {
       expect(structured.notice).toContain('`limit` 800');
       expect(structured.notice).toContain('served 500');
       expect(structured.notice).not.toContain('raise');
+    } finally {
+      await canvas.shutdown(ctx);
+    }
+  });
+
+  it('forwards the framework recovery hint on prepare-time invalid_sql errors while keeping SELECT-only hint on gate refusals (#81)', async () => {
+    const { canvas, canvasId } = await stage(10_000, 3);
+    try {
+      const unknownCol = await toolWireFailure(oecdDataframeQuery, {
+        canvas_id: canvasId,
+        sql: 'SELECT max(REF_AREA_label) FROM t',
+      });
+      expect(unknownCol.error.data).toMatchObject({
+        reason: 'invalid_sql',
+        recovery: { hint: expect.stringContaining('dataframe-describe') },
+      });
+      expect((unknownCol.error.data.recovery as { hint: string }).hint).not.toContain(
+        'Only SELECT is allowed',
+      );
+      expect(unknownCol.text).toContain('dataframe-describe');
+
+      const syntaxErr = await toolWireFailure(oecdDataframeQuery, {
+        canvas_id: canvasId,
+        sql: 'SELECT FROM t',
+      });
+      expect(syntaxErr.error.data).toMatchObject({
+        reason: 'invalid_sql',
+        recovery: { hint: expect.stringContaining('SQL syntax') },
+      });
+
+      for (const sql of [
+        'DROP TABLE t',
+        "SELECT * FROM read_csv('/etc/passwd')",
+        'SELECT 1; SELECT 2',
+      ]) {
+        const refused = await toolWireFailure(oecdDataframeQuery, { canvas_id: canvasId, sql });
+        expect(refused.error.data).toMatchObject({
+          reason: 'invalid_sql',
+          recovery: { hint: expect.stringContaining('Only SELECT is allowed') },
+        });
+      }
+    } finally {
+      await canvas.shutdown(ctx);
+    }
+  });
+
+  it('trims surrounding spaces on canvas_id while rejecting blank or inner spaces (#83)', async () => {
+    const { canvas, canvasId } = await stage(10_000, 2);
+    try {
+      const ok = await runToolContract(oecdDataframeQuery, {
+        canvas_id: `  ${canvasId}  `,
+        sql: 'SELECT n FROM t ORDER BY n',
+      });
+      expect(ok.isError).toBeUndefined();
+      expect(structuredOf(ok).row_count).toBe(2);
+
+      const blank = await runToolContract(oecdDataframeQuery, {
+        canvas_id: '          ',
+        sql: 'SELECT 1',
+      });
+      expect(blank.isError).toBe(true);
     } finally {
       await canvas.shutdown(ctx);
     }

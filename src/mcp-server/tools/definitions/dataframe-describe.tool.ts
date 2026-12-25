@@ -4,14 +4,14 @@
  */
 
 import { tool, z } from '@cyanheads/mcp-ts-core';
-import { CanvasIdSchema, type CanvasInstance } from '@cyanheads/mcp-ts-core/canvas';
+import type { CanvasInstance } from '@cyanheads/mcp-ts-core/canvas';
 import { JsonRpcErrorCode } from '@cyanheads/mcp-ts-core/errors';
 import { escapeMarkdownInline } from '@cyanheads/mcp-ts-core/utils';
-import { getCanvas } from '@/services/canvas-accessor/canvas-accessor.js';
+import { getCanvas, trimmedCanvasIdSchema } from '@/services/canvas-accessor/canvas-accessor.js';
 
 export const oecdDataframeDescribe = tool('oecd_dataframe_describe', {
   description:
-    'List tables and columns staged on a DataCanvas by a prior oecd_query_dataset spill. ' +
+    'List tables and columns staged on a DataCanvas by oecd_query_dataset (when a result spills or stage: true is set). ' +
     'Call this before oecd_dataframe_query to discover exact table and column names for SQL. ' +
     'Unavailable when the server runs with DataCanvas disabled.',
   annotations: {
@@ -20,7 +20,7 @@ export const oecdDataframeDescribe = tool('oecd_dataframe_describe', {
     openWorldHint: false,
   },
   input: z.object({
-    canvas_id: CanvasIdSchema.describe(
+    canvas_id: trimmedCanvasIdSchema.describe(
       'Canvas ID returned by oecd_query_dataset — exactly 10 characters of letters, digits, ' +
         'hyphens, and underscores. Identifies the DataCanvas session holding the staged ' +
         'observation tables.',
@@ -63,7 +63,7 @@ export const oecdDataframeDescribe = tool('oecd_dataframe_describe', {
       code: JsonRpcErrorCode.NotFound,
       when: 'The canvas_id has expired or was never created.',
       recovery:
-        'The canvas and its tables are gone. Re-run the oecd_query_dataset calls that staged them — a result that spills comes back with a fresh canvas_id — then pass that canvas_id here.',
+        'The canvas and its tables are gone. Re-run the oecd_query_dataset calls that staged them — a result that spills, or one called with stage: true, comes back with a fresh canvas_id — then pass that canvas_id here.',
     },
   ],
 

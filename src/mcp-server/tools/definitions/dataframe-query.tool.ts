@@ -5,15 +5,15 @@
 
 import { tool, z } from '@cyanheads/mcp-ts-core';
 import {
-  CanvasIdSchema,
   type CanvasInstance,
   DUCKDB_ERROR_REASONS,
   type QueryResult,
+  SQL_GATE_REASONS,
 } from '@cyanheads/mcp-ts-core/canvas';
 import { config } from '@cyanheads/mcp-ts-core/config';
 import { JsonRpcErrorCode, McpError } from '@cyanheads/mcp-ts-core/errors';
 import { escapeMarkdownInline } from '@cyanheads/mcp-ts-core/utils';
-import { getCanvas } from '@/services/canvas-accessor/canvas-accessor.js';
+import { getCanvas, trimmedCanvasIdSchema } from '@/services/canvas-accessor/canvas-accessor.js';
 import { applyCountLimit, type CountLimit, capOf, countLimitSchema } from '@/utils/count-limit.js';
 import { formatRecordTable } from '@/utils/format-table.js';
 
@@ -67,7 +67,7 @@ export const oecdDataframeQuery = tool('oecd_dataframe_query', {
     openWorldHint: false,
   },
   input: z.object({
-    canvas_id: CanvasIdSchema.describe(
+    canvas_id: trimmedCanvasIdSchema.describe(
       'Canvas ID returned by oecd_query_dataset — exactly 10 characters of letters, digits, ' +
         'hyphens, and underscores. Identifies the DataCanvas session holding the observation tables.',
     ),
@@ -119,7 +119,7 @@ export const oecdDataframeQuery = tool('oecd_dataframe_query', {
       code: JsonRpcErrorCode.NotFound,
       when: 'The canvas_id has expired or was never created.',
       recovery:
-        'The canvas and its tables are gone. Re-run the oecd_query_dataset calls that staged them — a result that spills comes back with a fresh canvas_id — then pass that canvas_id here.',
+        'The canvas and its tables are gone. Re-run the oecd_query_dataset calls that staged them — a result that spills, or one called with stage: true, comes back with a fresh canvas_id — then pass that canvas_id here.',
     },
     {
       reason: 'table_not_found',
@@ -240,7 +240,15 @@ export const oecdDataframeQuery = tool('oecd_dataframe_query', {
           throw ctx.fail('sql_execution_error', message, undefined, chain);
         }
         if (err.code === JsonRpcErrorCode.ValidationError) {
-          throw ctx.fail('invalid_sql', `SQL rejected: ${message}`, undefined, chain);
+          const frameworkHint =
+            err.data?.reason === SQL_GATE_REASONS.invalidSql
+              ? (err.data.recovery as { hint?: unknown } | undefined)?.hint
+              : undefined;
+          const data =
+            typeof frameworkHint === 'string' && frameworkHint.length > 0
+              ? { recovery: { hint: frameworkHint } }
+              : undefined;
+          throw ctx.fail('invalid_sql', `SQL rejected: ${message}`, data, chain);
         }
         // The same code and data, so it classifies as the engine's own error would.
         if (chain === undefined) throw new McpError(err.code, message, err.data);
@@ -280,7 +288,16 @@ export const oecdDataframeQuery = tool('oecd_dataframe_query', {
   },
 
   format: (result) => {
-    const cols = result.column_names;
+    const cols = [...result.column_names];
+    const seen = new Set(cols);
+    for (const row of result.rows) {
+      for (const key of Object.keys(row)) {
+        if (!seen.has(key)) {
+          seen.add(key);
+          cols.push(key);
+        }
+      }
+    }
     if (result.rows.length === 0 && !result.truncated) {
       const text =
         cols.length > 0

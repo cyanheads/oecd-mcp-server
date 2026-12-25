@@ -134,4 +134,20 @@ describe('oecdDataframeDescribe', () => {
     const text = (blocks[0] as { text: string }).text;
     expect(text).toContain('no tables staged');
   });
+
+  it('trims surrounding whitespace on canvas_id and rejects whitespace-only (#83)', async () => {
+    const mockInstance = buildMockInstance('canvas-001', []);
+    const acquire = vi.fn().mockResolvedValue(mockInstance);
+    setCanvas({ acquire } as never);
+
+    const ctx = createMockContext({ errors: oecdDataframeDescribe.errors });
+    const input = oecdDataframeDescribe.input.parse({ canvas_id: '  canvas-001  ' });
+    expect(input.canvas_id).toBe('canvas-001');
+    const result = await oecdDataframeDescribe.handler(input, ctx);
+    expect(acquire).toHaveBeenCalledWith('canvas-001', ctx);
+    expect(result.canvas_id).toBe('canvas-001');
+
+    expect(oecdDataframeDescribe.input.safeParse({ canvas_id: '          ' }).success).toBe(false);
+    expect(oecdDataframeDescribe.input.safeParse({ canvas_id: 'canv s-001' }).success).toBe(false);
+  });
 });

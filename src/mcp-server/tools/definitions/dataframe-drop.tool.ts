@@ -5,11 +5,11 @@
  */
 
 import { disabledTool, tool, z } from '@cyanheads/mcp-ts-core';
-import { CanvasIdSchema, type CanvasInstance } from '@cyanheads/mcp-ts-core/canvas';
+import type { CanvasInstance } from '@cyanheads/mcp-ts-core/canvas';
 import { JsonRpcErrorCode } from '@cyanheads/mcp-ts-core/errors';
 import { escapeMarkdownInline } from '@cyanheads/mcp-ts-core/utils';
 import { getServerConfig } from '@/config/server-config.js';
-import { getCanvas } from '@/services/canvas-accessor/canvas-accessor.js';
+import { getCanvas, trimmedCanvasIdSchema } from '@/services/canvas-accessor/canvas-accessor.js';
 
 const oecdDataframeDropDefinition = tool('oecd_dataframe_drop', {
   description:
@@ -24,7 +24,7 @@ const oecdDataframeDropDefinition = tool('oecd_dataframe_drop', {
     openWorldHint: false,
   },
   input: z.object({
-    canvas_id: CanvasIdSchema.describe(
+    canvas_id: trimmedCanvasIdSchema.describe(
       'Canvas ID returned by oecd_query_dataset — exactly 10 characters of letters, digits, ' +
         'hyphens, and underscores. Identifies the DataCanvas holding the table to drop.',
     ),
@@ -96,8 +96,9 @@ const oecdDataframeDropDefinition = tool('oecd_dataframe_drop', {
      * to the caller, and the listing also yields the kind and what remains.
      */
     const staged = await instance.describe();
-    const target = staged.find((t) => t.name === input.table_name);
-    const notFoundMessage = `Canvas "${input.canvas_id}" holds no table or view named "${input.table_name}"`;
+    const tableName = input.table_name.trim();
+    const target = staged.find((t) => t.name === tableName);
+    const notFoundMessage = `Canvas "${input.canvas_id}" holds no table or view named "${tableName}"`;
     if (!target) throw ctx.fail('table_not_found', notFoundMessage);
 
     ctx.log.info('Dropping DataCanvas table', {

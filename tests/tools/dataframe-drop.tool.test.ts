@@ -312,4 +312,30 @@ describe('oecdDataframeDrop', () => {
       },
     });
   });
+
+  it('trims surrounding whitespace on canvas_id and table_name while rejecting internal spaces (#83)', async () => {
+    const canvasId = await stagedCanvas();
+
+    const result = await runToolContract(drop, {
+      canvas_id: `  ${canvasId}  `,
+      table_name: '  spilled_cpi  ',
+    });
+
+    expect(result.isError).toBeUndefined();
+    expect(result.structuredContent).toMatchObject({
+      canvas_id: canvasId,
+      table_name: 'spilled_cpi',
+      kind: 'table',
+    });
+    expect(await tableNames(canvasId)).toEqual(['spilled_gdp', 'usa_gdp']);
+
+    const blankTable = await toolWireError(drop, {
+      canvas_id: canvasId,
+      table_name: '   ',
+    });
+    expect(blankTable).toMatchObject({
+      code: JsonRpcErrorCode.NotFound,
+      data: { reason: 'table_not_found' },
+    });
+  });
 });
