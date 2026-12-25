@@ -1,6 +1,6 @@
 # oecd-mcp-server - Directory Structure
 
-Generated on: 2026-11-28 08:28:07
+Generated on: 2026-12-25 09:03:47
 
 ```text
 oecd-mcp-server/
@@ -187,6 +187,7 @@ oecd-mcp-server/
 │   │       └── types.ts
 │   ├── utils/
 │   │   ├── count-limit.ts
+│   │   ├── fold-text.ts
 │   │   ├── format-dataflow-description.ts
 │   │   ├── format-table.ts
 │   │   └── word-start-text.ts
@@ -254,6 +255,7 @@ oecd-mcp-server/
 ├── server.json
 ├── tsconfig.build.json
 ├── tsconfig.json
+├── tsconfig.scripts.json
 └── vitest.config.ts
 ```
 

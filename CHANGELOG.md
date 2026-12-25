@@ -2,6 +2,10 @@
 
 All notable changes to this project. Each entry links to its full per-version file in [changelog/](changelog/).
 
+## [0.8.2](changelog/0.8.x/0.8.2.md) — 2026-12-25
+
+Discover OECD default selections and data update dates, stage any query result for SQL on request, search by exact dataflow ID with tighter name ranking and Unicode folding, and handle text observations and SDMX edge cases.
+
 ## [0.8.1](changelog/0.8.x/0.8.1.md) — 2026-11-28
 
 Select a published OECD dataflow edition and check which dimension codes have data in the period you plan to query.
