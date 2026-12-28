@@ -10,10 +10,11 @@ import { oecdDataframeDrop } from '@/mcp-server/tools/definitions/dataframe-drop
 import { oecdDataframeQuery } from '@/mcp-server/tools/definitions/dataframe-query.tool.js';
 import { oecdGetDatasetInfo } from '@/mcp-server/tools/definitions/get-dataset-info.tool.js';
 import { oecdGetDimensionValues } from '@/mcp-server/tools/definitions/get-dimension-values.tool.js';
+import { oecdGetMethodology } from '@/mcp-server/tools/definitions/get-methodology.tool.js';
 import { oecdListAgencies } from '@/mcp-server/tools/definitions/list-agencies.tool.js';
 import { oecdQueryDataset } from '@/mcp-server/tools/definitions/query-dataset.tool.js';
 import { oecdSearchDatasets } from '@/mcp-server/tools/definitions/search-datasets.tool.js';
-import { formatTable } from '@/utils/format-table.js';
+import { formatRecordTable, formatTable } from '@/utils/format-table.js';
 
 const markdown = new MarkdownIt({ html: true });
 const punctuation = 'A*B* [C](https://invalid.example) | <tag> &amp; `D` _E_ ~F~';
@@ -217,12 +218,22 @@ describe('upstream text rendering', () => {
           name: punctuation,
           kind: 'table',
           row_count: 2,
+          query: {
+            flow_ref: punctuation,
+            version: punctuation,
+            key: punctuation,
+            start_period: punctuation,
+            end_period: punctuation,
+            last_n_observations: 5,
+          },
           columns: [{ name: punctuation, type: 'VARCHAR' }],
         },
       ],
       table_count: 1,
     });
-    expect(textOf(blocks).split(punctuation)).toHaveLength(4);
+    const text = textOf(blocks);
+    expect(text.split(punctuation)).toHaveLength(9);
+    expect(text).toContain('last_n_observations=5');
   });
 
   it('renders the dropped name and every remaining name literally', () => {
@@ -234,5 +245,192 @@ describe('upstream text rendering', () => {
     });
     expect(textOf(blocks).split(punctuation)).toHaveLength(4);
     expect(textOf(blocks)).toContain('last');
+  });
+
+  it('#91: wraps edge-underscore SDMX codes/headers/IDs as code spans without backslash escapes while leaving plain values unquoted', () => {
+    const table = formatTable(
+      ['_col', 'Code', 'Label'],
+      [
+        ['_T', '_Z', 'Total'],
+        ['A__B', 'FOO_', 'Y_GE15'],
+        ['KOR', '2026-11', '4'],
+        ['', 'United States', '—'],
+      ],
+    );
+    expect(table).toContain('| `_col` | Code | Label |');
+    expect(table).toContain('| `_T` | `_Z` | Total |');
+    expect(table).toContain('| `A__B` | `FOO_` | Y_GE15 |');
+    expect(table).toContain('| KOR | 2026-11 | 4 |');
+    expect(table).toContain('|  | United States | — |');
+    expect(table).not.toContain('\\_');
+
+    const recTable = formatRecordTable(
+      ['_col', 'SEX_code', 'label'],
+      [{ _col: '_T', SEX_code: '_Z', label: 'Total' }],
+    );
+    expect(recTable).toContain('| `_col` | SEX_code | label |');
+    expect(recTable).toContain('| `_T` | `_Z` | Total |');
+    expect(recTable).not.toContain('\\_');
+
+    const infoText = (
+      oecdGetDatasetInfo.format!({
+        flow_ref: 'OECD.ELS.HD,DSD_SHA@DF_SHA',
+        dimensions: [{ id: 'SEX', name: 'Sex', position: 1 }],
+        key_example: '...........',
+        default_selection: {
+          key: '..EXP_HEALTH.PT_B1GQ._T.._T.._T...',
+          start_period: '2015',
+        },
+        source: 'OECD',
+      })[0] as { text: string }
+    ).text;
+    expect(infoText).toContain('key=`..EXP_HEALTH.PT_B1GQ._T.._T.._T...`');
+    expect(infoText).toContain('**Key example (all wildcards):** `...........`');
+    expect(infoText).not.toContain('\\_');
+
+    const queryText = (
+      oecdQueryDataset.format!({
+        rows: [{ SEX: 'Total', SEX_code: '_T', value: 4, value_scale: 1 }],
+        row_count: 100,
+        constant_columns: { ACTIVITY: { code: '_Z', label: 'Not applicable' } },
+        query_flow_ref: 'OECD.SDD.TPS,DSD_LFS@DF_IALFS_UNE_M',
+        query_key: 'USA.UNE_LF_M._Z._T..M',
+        canvas_id: 'kyGizjwz4_',
+        table_name: '_tbl',
+        truncated: true,
+        source: 'OECD',
+      })[0] as { text: string }
+    ).text;
+    expect(queryText).toContain('key=`USA.UNE_LF_M._Z._T..M`');
+    expect(queryText).toContain('canvas_id: `kyGizjwz4_`');
+    expect(queryText).toContain('table: `_tbl`');
+    expect(queryText).toContain('| ACTIVITY | `_Z` | Not applicable |');
+    expect(queryText).toContain('| Total | `_T` | 4 | 1 |');
+    expect(queryText).not.toContain('\\_');
+
+    const emptyKeyQueryText = (
+      oecdQueryDataset.format!({
+        rows: [],
+        row_count: 0,
+        constant_columns: {},
+        query_flow_ref: 'OECD.SDD.NAD,DSD_NAAG@DF_NAAG_I',
+        query_key: '',
+        source: 'OECD',
+      })[0] as { text: string }
+    ).text;
+    expect(emptyKeyQueryText).toContain('Query: OECD.SDD.NAD,DSD_NAAG@DF_NAAG_I key=\n');
+    expect(emptyKeyQueryText).not.toContain('``');
+
+    const dfEmptyText = (
+      oecdDataframeQuery.format!({
+        rows: [],
+        row_count: 0,
+        column_names: ['_col', 'A__B', 'KOR'],
+      })[0] as { text: string }
+    ).text;
+    expect(dfEmptyText).toContain('Columns: `_col`, `A__B`, KOR');
+    expect(dfEmptyText).not.toContain('\\_');
+
+    for (const id of ['kyGizjwz4_', 'a_-bcdefgh', 'a__bcdefgh']) {
+      const descText = (
+        oecdDataframeDescribe.format!({
+          canvas_id: id,
+          tables: [
+            {
+              name: '_tbl',
+              kind: 'table',
+              row_count: 2,
+              columns: [{ name: '_col', type: 'VARCHAR' }],
+            },
+          ],
+          table_count: 1,
+        })[0] as { text: string }
+      ).text;
+      expect(descText).toContain(`\`${id}\``);
+      expect(descText).toContain('`_tbl`');
+      expect(descText).toContain('`_col`');
+      expect(descText).not.toContain('\\_');
+
+      const dropText = (
+        oecdDataframeDrop.format!({
+          canvas_id: id,
+          table_name: '_tbl',
+          kind: 'table',
+          remaining_tables: ['_rem', 'spilled_1'],
+        })[0] as { text: string }
+      ).text;
+      expect(dropText).toContain(`\`${id}\``);
+      expect(dropText).toContain('`_tbl`');
+      expect(dropText).toContain('`_rem`');
+      expect(dropText).not.toContain('\\_');
+    }
+  });
+
+  it('#95: renders archived status across search and all flow_ref tool format() outputs while omitting it on current rows', () => {
+    const searchBlocks = oecdSearchDatasets.format!({
+      dataflows: [
+        {
+          flow_ref: 'OECD.SDD.NAD,DSD_FIN_DASH@DF_7II_INDIC',
+          agency_id: 'OECD.SDD.NAD',
+          name: 'Institutional investors indicators',
+        },
+        {
+          flow_ref: 'OECD,DF_7II_INDIC',
+          agency_id: 'OECD',
+          archived: true,
+          name: 'Institutional investors indicators - archived',
+        },
+      ],
+      result_count: 2,
+      total_matches: 2,
+      offset: 0,
+      source: 'OECD',
+    });
+    const searchText = textOf(searchBlocks);
+    expect(searchText).toContain('OECD,DF_7II_INDIC [archived]');
+    expect(searchText).not.toContain(
+      'DF_7II_INDIC [archived]\n  Institutional investors indicators\n  Agency: OECD.SDD.NAD',
+    );
+
+    const infoBlocks = oecdGetDatasetInfo.format!({
+      flow_ref: 'OECD,DF_EO83_OUTLOOK83',
+      archived: true,
+      dimensions: [{ id: 'LOCATION', name: 'Country', position: 1 }],
+      key_example: '',
+      source: 'OECD',
+    });
+    expect(textOf(infoBlocks)).toContain('Status: archived (no longer updated by OECD)');
+
+    const dimBlocks = oecdGetDimensionValues.format!({
+      flow_ref: 'OECD,DF_EO83_OUTLOOK83',
+      archived: true,
+      dimension_id: 'LOCATION',
+      codes: [{ id: 'USA', name: 'United States' }],
+      code_count: 1,
+      available_only: false,
+      source: 'OECD',
+    });
+    expect(textOf(dimBlocks)).toContain('Status: archived (no longer updated by OECD)');
+
+    const queryBlocks = oecdQueryDataset.format!({
+      rows: [{ LOCATION: 'United States', LOCATION_code: 'USA', value: 6.1, value_scale: 1 }],
+      row_count: 1,
+      constant_columns: {},
+      query_flow_ref: 'OECD,DF_EO83_OUTLOOK83',
+      archived: true,
+      query_key: 'USA.UNR.A',
+      source: 'OECD',
+    });
+    expect(textOf(queryBlocks)).toContain('Status: archived (no longer updated by OECD)');
+
+    const methodBlocks = oecdGetMethodology.format!({
+      flow_ref: 'OECD,DF_EO83_OUTLOOK83',
+      archived: true,
+      notes: [],
+      topics: [],
+      total: 0,
+      source: 'OECD',
+    });
+    expect(textOf(methodBlocks)).toContain('Status: archived (no longer updated by OECD)');
   });
 });

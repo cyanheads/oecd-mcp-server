@@ -34,9 +34,10 @@ await createApp({
   skills: 'skills',
   usageReporting: { endpoint: 'https://telemetry.cyanheads.com/v1/reports' },
   instructions:
-    'OECD Statistics MCP server — keyless access to 1,500+ OECD dataflows via SDMX 2.1.\n' +
+    'OECD Statistics MCP server — keyless access to 1,500+ OECD dataflows via SDMX 2.1/v2.\n' +
     'Workflow: oecd_list_agencies → oecd_search_datasets → oecd_get_dataset_info ' +
     '→ oecd_get_dimension_values (use available_only for codes with data, or pass period bounds for a historical window) → oecd_query_dataset.\n' +
+    'Use oecd_get_methodology to read OECD reference metadata (definitions, data sources, series breaks, and projection cut-offs) for a dataflow or key.\n' +
     'Each coded component carries <ID>_code beside its label; components that hold one value across a result arrive once in constant_columns.\n' +
     'Large results (multi-country time-series) spill to DataCanvas, or pass stage: true on oecd_query_dataset to stage any result for SQL; ' +
     'use oecd_dataframe_describe + oecd_dataframe_query for SQL analytics.\n' +

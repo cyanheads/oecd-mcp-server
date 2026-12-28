@@ -11,6 +11,7 @@ import { describe, expect, it } from 'vitest';
 import { oecdDataflowResource } from '@/mcp-server/resources/definitions/dataflow.resource.js';
 import { oecdGetDatasetInfo } from '@/mcp-server/tools/definitions/get-dataset-info.tool.js';
 import { oecdGetDimensionValues } from '@/mcp-server/tools/definitions/get-dimension-values.tool.js';
+import { oecdGetMethodology } from '@/mcp-server/tools/definitions/get-methodology.tool.js';
 import { oecdListAgencies } from '@/mcp-server/tools/definitions/list-agencies.tool.js';
 import { oecdQueryDataset } from '@/mcp-server/tools/definitions/query-dataset.tool.js';
 import { oecdSearchDatasets } from '@/mcp-server/tools/definitions/search-datasets.tool.js';
@@ -23,6 +24,7 @@ const OECD_REACHING: ReadonlyArray<readonly [string, WithErrors]> = [
   ['oecd_search_datasets', oecdSearchDatasets],
   ['oecd_get_dataset_info', oecdGetDatasetInfo],
   ['oecd_get_dimension_values', oecdGetDimensionValues],
+  ['oecd_get_methodology', oecdGetMethodology],
   ['oecd_query_dataset', oecdQueryDataset],
   ['oecd://dataflow/{agency_id}/{flow_id}', oecdDataflowResource],
 ];
@@ -31,6 +33,7 @@ const OECD_REACHING: ReadonlyArray<readonly [string, WithErrors]> = [
 const FLOW_REF_SURFACES: ReadonlyArray<readonly [string, WithErrors]> = [
   ['oecd_get_dataset_info', oecdGetDatasetInfo],
   ['oecd_get_dimension_values', oecdGetDimensionValues],
+  ['oecd_get_methodology', oecdGetMethodology],
   ['oecd_query_dataset', oecdQueryDataset],
 ];
 
@@ -70,15 +73,19 @@ describe('invalid_flow_ref is one failure with one answer', () => {
 });
 
 describe('invalid_key is one failure with one answer', () => {
-  it('reads the same on oecd_query_dataset and oecd_get_dimension_values', () => {
+  it('reads the same on oecd_query_dataset, oecd_get_dataset_info, oecd_get_dimension_values, and oecd_get_methodology', () => {
     const query = declaredError(oecdQueryDataset, 'invalid_key');
+    const info = declaredError(oecdGetDatasetInfo, 'invalid_key');
     const dimensions = declaredError(oecdGetDimensionValues, 'invalid_key');
+    const methodology = declaredError(oecdGetMethodology, 'invalid_key');
 
-    expect(dimensions.code).toBe(JsonRpcErrorCode.ValidationError);
-    expect(dimensions.code).toBe(query.code);
-    expect(dimensions.retryable).toBe(query.retryable);
-    for (const entry of [query, dimensions]) {
-      // Both check the key's characters themselves; a wrong segment count fails either way.
+    for (const entry of [info, dimensions, methodology]) {
+      expect(entry.code).toBe(JsonRpcErrorCode.ValidationError);
+      expect(entry.code).toBe(query.code);
+      expect(entry.retryable).toBe(query.retryable);
+    }
+    for (const entry of [query, info, dimensions, methodology]) {
+      // Every surface checks the key's characters themselves; a wrong segment count fails either way.
       expect(entry.when).toContain('outside the SDMX key set');
       expect(entry.when).toMatch(/\bsegments\b/);
       expect(entry.recovery).toMatch(

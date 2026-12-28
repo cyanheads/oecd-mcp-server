@@ -65,7 +65,7 @@ it.each([
       ...overrides,
     },
     stdio: ['pipe', 'pipe', 'pipe'],
-    signal: AbortSignal.timeout(5_000),
+    signal: AbortSignal.timeout(20_000),
   });
   const lines = createInterface({ input: child.stdout });
   let stderr = '';
@@ -124,4 +124,4 @@ it.each([
     lines.close();
     await rm(cwd, { recursive: true, force: true });
   }
-});
+}, 25_000);

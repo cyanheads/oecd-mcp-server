@@ -35,6 +35,7 @@ const VALID_ARGUMENTS: Readonly<Record<string, Readonly<Record<string, unknown>>
   oecd_search_datasets: { query: 'gdp' },
   oecd_get_dataset_info: { flow_ref: FLOW_REF },
   oecd_get_dimension_values: { flow_ref: FLOW_REF, dimension_id: 'REF_AREA' },
+  oecd_get_methodology: { flow_ref: FLOW_REF },
   oecd_query_dataset: { flow_ref: FLOW_REF, key: 'A.USA..' },
   oecd_dataframe_describe: { canvas_id: CANVAS_ID },
   oecd_dataframe_query: { canvas_id: CANVAS_ID, sql: 'SELECT 1' },
