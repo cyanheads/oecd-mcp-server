@@ -682,7 +682,9 @@ describe('oecdGetDimensionValues filtering', () => {
 
     expect(result.isError).toBeFalsy();
     expect(result.structuredContent).toMatchObject({ code_count: 164, totalCount: 1164, notice });
-    expect(renderedOf(result)).toContain(notice);
+    expect(textOf(result)).toContain(notice);
+    expect(textOf(result)).not.toContain('\\`limit\\`');
+    expect(renderedOf(result)).toContain(notice.replace('`limit`', 'limit'));
   });
 
   it('leaves totalCount unset when the page covers every match', async () => {
@@ -1598,7 +1600,9 @@ describe('oecdGetDimensionValues available_only and key', () => {
       totalCount: 1164,
       notice,
     });
-    expect(renderedOf(result)).toContain(notice);
+    expect(textOf(result)).toContain(notice);
+    expect(textOf(result)).not.toContain('\\`limit\\`');
+    expect(renderedOf(result)).toContain(notice.replace('`limit`', 'limit'));
   });
 
   it('names the call’s budget running out during the availability read upstream_timeout, at 50 s', async () => {
@@ -3036,5 +3040,1192 @@ describe('oecdGetDimensionValues trimming, case-insensitive dimension_id (#83), 
     expect(declaredRecovery(oecdGetDimensionValues, 'invalid_flow_ref')).toBe(
       'Obtain valid flow_ref values from oecd_search_datasets — search by the dataflow ID if you only lack the agency — and pass one unchanged, e.g. "OECD.SDD.NAD,DSD_NAAG@DF_NAAG_I".',
     );
+  });
+
+  it('#91: renders quoted edge-underscore codes as code spans in key/parent notices, preserves count-limit backticks, and escapes untrusted query text', async () => {
+    const dsdUnderscore = {
+      data: {
+        dataStructures: [
+          {
+            id: 'DSD_UNDERSCORE',
+            dataStructureComponents: {
+              dimensionList: {
+                dimensions: [
+                  {
+                    id: 'SEX',
+                    position: 0,
+                    localRepresentation: {
+                      enumeration: 'urn:sdmx:org.sdmx.infomodel.codelist.Codelist=OECD:CL_SEX(1.0)',
+                    },
+                  },
+                ],
+                timeDimensions: [{ id: 'TIME_PERIOD', position: 1 }],
+              },
+            },
+          },
+        ],
+      },
+    };
+    const codelistUnderscore = {
+      data: {
+        codelists: [
+          {
+            id: 'CL_SEX',
+            agencyID: 'OECD',
+            codes: [
+              { id: '_T', name: 'Total' },
+              { id: '_Z', name: 'Not applicable', parent: '_T' },
+            ],
+          },
+        ],
+      },
+    };
+    const availUnderscore = {
+      data: {
+        contentConstraints: [
+          {
+            annotations: [{ id: 'obs_count', title: '10', type: 'sdmx_metrics' }],
+            cubeRegions: [{ isIncluded: true, keyValues: [{ id: 'SEX', values: ['_T'] }] }],
+          },
+        ],
+      },
+    };
+    fake = installScriptedFetch((url) => {
+      if (url.includes('/availableconstraint/')) return json(availUnderscore);
+      if (url.includes('/codelist/')) return json(codelistUnderscore);
+      return json(dsdUnderscore);
+    });
+
+    const keyRes = await runToolContract(oecdGetDimensionValues, {
+      flow_ref: FLOW_REF,
+      dimension_id: 'SEX',
+      key: '_t',
+      limit: 20_000,
+    });
+    expect(keyRes.isError).toBeFalsy();
+    const keyNotice = (keyRes.structuredContent as { notice: string }).notice;
+    expect(keyNotice).toContain(
+      '`limit` 20000 is above the per-call maximum of 10000; served 10000.',
+    );
+    expect(keyNotice).toContain('SEX "_t" matches "_T" only by case');
+    const keyText = textOf(keyRes);
+    expect(keyText).toContain(
+      '`limit` 20000 is above the per-call maximum of 10000; served 10000.',
+    );
+    expect(keyText).not.toContain('\\`limit\\`');
+    expect(keyText).toContain('"`_t`" matches "`_T`"');
+    expect(keyText).not.toContain('\\_t');
+    expect(keyText).not.toContain('\\_T');
+    expect(keyText).toContain('| `_T` | Total |');
+
+    // Parent notice with "_t"/"_T" and untrusted query with markdown + literal backticks.
+    const parentCaseRes = await runToolContract(oecdGetDimensionValues, {
+      flow_ref: FLOW_REF,
+      dimension_id: 'SEX',
+      parent: '_t',
+    });
+    expect(parentCaseRes.isError).toBeFalsy();
+    const parentNotice = (parentCaseRes.structuredContent as { notice: string }).notice;
+    expect(parentNotice).toContain('has parent "_t" — found parent "_T"');
+    expect(textOf(parentCaseRes)).toContain('has parent "`_t`" — found parent "`_T`"');
+    expect(textOf(parentCaseRes)).not.toContain('\\_t');
+
+    const untrustedRes = await runToolContract(oecdGetDimensionValues, {
+      flow_ref: FLOW_REF,
+      dimension_id: 'SEX',
+      parent: '_T',
+      query: '*rate* [x](y) # `limit`',
+    });
+    expect(untrustedRes.isError).toBeFalsy();
+    const untrustedText = textOf(untrustedRes);
+    expect(untrustedText).toContain('with parent "`_T`"');
+    expect(untrustedText).toContain('\\*rate\\* \\[x\\](y) # \\`limit\\`');
+    expect(renderedOf(untrustedRes)).toContain('matches "*rate* [x](y) # `limit`"');
+
+    // Error literals: edge-underscore identifiers render as code spans without backticking prose.
+    const badKey = await toolWireFailure(oecdGetDimensionValues, {
+      flow_ref: FLOW_REF,
+      dimension_id: 'SEX',
+      key: '_t.EXTRA',
+    });
+    expect(badKey.error.data).toMatchObject({ reason: 'invalid_key' });
+    expect(badKey.text).toContain('"`_t.EXTRA`"');
+    expect(badKey.text).not.toContain('\\_t');
+
+    const plainBadKey = await toolWireFailure(oecdGetDimensionValues, {
+      flow_ref: FLOW_REF,
+      dimension_id: 'SEX',
+      key: 'in.no',
+    });
+    expect(plainBadKey.error.data).toMatchObject({ reason: 'invalid_key' });
+    expect(plainBadKey.text).not.toContain('`in`');
+    expect(plainBadKey.text).not.toContain('`no`');
+
+    const badDim = await toolWireFailure(oecdGetDimensionValues, {
+      flow_ref: FLOW_REF,
+      dimension_id: '_DIM',
+    });
+    expect(badDim.error.data).toMatchObject({ reason: 'dimension_not_found' });
+    expect(badDim.text).toContain('"`_DIM`"');
+    expect(badDim.text).not.toContain('\\_DIM');
+
+    const plainBadDim = await toolWireFailure(oecdGetDimensionValues, {
+      flow_ref: FLOW_REF,
+      dimension_id: 'in',
+    });
+    expect(plainBadDim.error.data).toMatchObject({ reason: 'dimension_not_found' });
+    expect(plainBadDim.text).toContain('not found in dataflow');
+    expect(plainBadDim.text).not.toContain('`in`');
+  });
+});
+
+// ── Hyphen/whitespace label folding (#92) and expanded country aliases + Eurozone rewrite (#93) ──
+
+/** Complete real OECD.ELS.HD:CL_FINANCING_SCHEME@1.0 codelist (17 codes). */
+const FINANCING_SCHEME_CODELIST_RESPONSE = {
+  data: {
+    codelists: [
+      {
+        codes: [
+          { id: '_T', name: 'Total' },
+          { id: 'HF1', name: 'Government/compulsory schemes' },
+          { id: 'HF11', name: 'Government schemes' },
+          { id: 'HF12HF13', name: 'Compulsory contributory health insurance schemes' },
+          { id: 'HF121', name: 'Social health insurance schemes' },
+          { id: 'HF122', name: 'Compulsory private insurance schemes' },
+          { id: 'HF2HF3', name: 'Voluntary schemes/household out-of-pocket payments' },
+          { id: 'HF2', name: 'Voluntary healthcare payment schemes' },
+          { id: 'HF21', name: 'Voluntary health insurance schemes' },
+          { id: 'HF22', name: 'NPISH financing schemes' },
+          { id: 'HF23', name: 'Enterprise financing schemes' },
+          { id: 'HF3', name: 'Household out-of-pocket payments' },
+          { id: 'HF31', name: 'Out-of-pocket excluding cost-sharing' },
+          { id: 'HF32', name: 'Cost-sharing with third-party payers' },
+          { id: 'HF4', name: 'Rest of the world financing schemes (non-resident)' },
+          { id: '_U', name: 'Unknown' },
+          { id: '_Z', name: 'Not applicable' },
+        ],
+      },
+    ],
+  },
+};
+
+/** Real OECD.ELS.HD:CL_HEALTH_FUNCTION@1.1 subset covering hyphenated care labels. */
+const HEALTH_FUNCTION_CODELIST_RESPONSE = {
+  data: {
+    codelists: [
+      {
+        codes: [
+          { id: 'HC1', name: 'Curative care' },
+          { id: 'HC2', name: 'Rehabilitative care' },
+          { id: 'HC3', name: 'Long-term care (health)' },
+          { id: 'HC6', name: 'Preventive care' },
+          { id: 'HCR1', name: 'Long-term care (social)' },
+          { id: 'LTC_TOT', name: 'Total long-term care expenditure' },
+        ],
+      },
+    ],
+  },
+};
+
+/** Real OECD:CL_AREA@1.13 subset covering all 21 #93 targets, siblings, euro area, and #92 edge cases. */
+const EXPANDED_AREA_CODELIST_RESPONSE = {
+  data: {
+    codelists: [
+      {
+        codes: [
+          { id: 'ARE', name: 'United Arab Emirates' },
+          { id: 'AUS', name: 'Australia' },
+          { id: 'AUT', name: 'Austria' },
+          { id: 'CIV', name: 'Côte d’Ivoire' },
+          { id: 'COD', name: 'Democratic Republic of the Congo' },
+          { id: 'COG', name: 'Congo' },
+          { id: 'CPV', name: 'Cabo Verde' },
+          { id: 'CSK_F', name: 'Former Czechoslovakia' },
+          { id: 'CZE', name: 'Czechia' },
+          { id: 'E4M', name: 'Major four euro area countries' },
+          { id: 'EA', name: 'Euro area' },
+          { id: 'EA00', name: 'Euro area (evolving composition)' },
+          { id: 'EA19', name: 'Euro area (19 countries)' },
+          { id: 'EA20', name: 'Euro area (20 countries)' },
+          { id: 'EA21', name: 'Euro area (21 countries)' },
+          { id: 'FRA', name: 'France' },
+          { id: 'FR1', name: 'Île-de-France', parent: 'FRA' },
+          { id: 'FRB', name: 'Centre — Val de Loire', parent: 'FRA' },
+          { id: 'GBR', name: 'United Kingdom' },
+          { id: 'GBRXUKN', name: 'Great Britain' },
+          { id: 'GMB', name: 'Gambia' },
+          { id: 'HKG', name: 'Hong Kong (China)' },
+          { id: 'KNA', name: 'Saint Kitts and Nevis' },
+          { id: 'KOR', name: 'Korea' },
+          { id: 'LAO', name: 'Lao People’s Democratic Republic' },
+          { id: 'LBN', name: 'Lebanon' },
+          { id: 'LCA', name: 'Saint Lucia' },
+          { id: 'MMR', name: 'Myanmar' },
+          { id: 'NLD', name: 'Netherlands' },
+          { id: 'OECD', name: 'OECD' },
+          { id: 'OECDA', name: 'OECD America' },
+          { id: 'AXOECD', name: 'Non-OECD America' },
+          { id: 'OECDXEA', name: 'OECD excluding the euro area' },
+          { id: 'OECDXUSAJPNEA17', name: 'OECD countries except USA, JPN and euro area' },
+          { id: 'PRK', name: 'Democratic People’s Republic of Korea' },
+          { id: 'PSE', name: 'Palestinian Authority or West Bank and Gaza Strip' },
+          { id: 'RUS', name: 'Russia' },
+          { id: 'SVK', name: 'Slovak Republic' },
+          { id: 'SWZ', name: 'Eswatini' },
+          { id: 'TLS', name: 'Timor-Leste' },
+          { id: 'TUR', name: 'Türkiye' },
+          { id: 'TWN', name: 'Chinese Taipei' },
+          { id: 'UKR', name: 'Ukraine' },
+          { id: 'UMI', name: 'United States Minor Outlying Islands' },
+          { id: 'USA', name: 'United States' },
+          { id: 'VCT', name: 'Saint Vincent and the Grenadines' },
+          { id: 'VIR', name: 'United States Virgin Islands' },
+          { id: 'VNM', name: 'Viet Nam' },
+          {
+            id: 'WXANNEX1',
+            name: 'Non-Annex I of the United Nations Framework Convention on Climate \nChange Parties',
+          },
+          { id: 'PA', name: 'Percent per annum' },
+          { id: 'A-B', name: 'Synthetic hyphenated code ID' },
+        ],
+      },
+    ],
+  },
+};
+
+/** DSD exposing REF_AREA, FINANCING_SCHEME, FUNCTION, and FREQ for #92 and #93 tests. */
+const LABEL_FOLD_DSD_RESPONSE = {
+  data: {
+    dataStructures: [
+      {
+        annotations: [],
+        dataStructureComponents: {
+          dimensionList: {
+            dimensions: [
+              {
+                id: 'REF_AREA',
+                position: 0,
+                name: 'Reference area',
+                localRepresentation: {
+                  enumeration: 'urn:sdmx:org.sdmx.infomodel.codelist.Codelist=OECD:CL_AREA(1.13)',
+                },
+              },
+              {
+                id: 'FINANCING_SCHEME',
+                position: 1,
+                name: 'Financing scheme',
+                localRepresentation: {
+                  enumeration:
+                    'urn:sdmx:org.sdmx.infomodel.codelist.Codelist=OECD.ELS.HD:CL_FINANCING_SCHEME(1.0)',
+                },
+              },
+              {
+                id: 'FUNCTION',
+                position: 2,
+                name: 'Function',
+                localRepresentation: {
+                  enumeration:
+                    'urn:sdmx:org.sdmx.infomodel.codelist.Codelist=OECD.ELS.HD:CL_HEALTH_FUNCTION(1.1)',
+                },
+              },
+              {
+                id: 'FREQ',
+                position: 3,
+                name: 'Frequency',
+                localRepresentation: {
+                  enumeration: 'urn:sdmx:org.sdmx.infomodel.codelist.Codelist=OECD:CL_FREQ(1.0)',
+                },
+              },
+            ],
+            timeDimensions: [{ id: 'TIME_PERIOD', name: 'Time Period' }],
+          },
+        },
+      },
+    ],
+  },
+};
+
+describe('oecdGetDimensionValues hyphen/whitespace label folding (#92) characterization', () => {
+  let fake: ScriptedFetch | undefined;
+
+  function serveExpanded(): ScriptedFetch {
+    fake = installScriptedFetch((url) => {
+      if (url.includes('/codelist/OECD/CL_AREA/')) return json(EXPANDED_AREA_CODELIST_RESPONSE);
+      if (url.includes('/codelist/OECD.ELS.HD/CL_FINANCING_SCHEME/')) {
+        return json(FINANCING_SCHEME_CODELIST_RESPONSE);
+      }
+      if (url.includes('/codelist/OECD.ELS.HD/CL_HEALTH_FUNCTION/')) {
+        return json(HEALTH_FUNCTION_CODELIST_RESPONSE);
+      }
+      if (url.includes('/codelist/')) return json(CODELIST_RESPONSE);
+      return json(LABEL_FOLD_DSD_RESPONSE);
+    });
+    return fake;
+  }
+
+  beforeEach(() => {
+    vi.restoreAllMocks();
+    process.env.OECD_BASE_URL = FAKE_BASE;
+    process.env.OECD_TIMEOUT_MS = '5000';
+    initStructureService();
+  });
+
+  afterEach(() => {
+    const installed = fake;
+    fake = undefined;
+    installed?.restore();
+  });
+
+  it.each(['-', ' - ', '–', '\u0301-\u0301'])(
+    'hyphen-only query %j matches only hyphenated labels and hyphenated code IDs (never spaced-only labels)',
+    async (query) => {
+      serveExpanded();
+
+      const result = await runToolContract(oecdGetDimensionValues, {
+        flow_ref: FLOW_REF,
+        dimension_id: 'REF_AREA',
+        query,
+      });
+
+      const ids = (result.structuredContent as { codes: Array<{ id: string }> }).codes.map(
+        (c) => c.id,
+      );
+      expect(ids).toEqual(['FR1', 'FRB', 'AXOECD', 'TLS', 'WXANNEX1', 'A-B']);
+      expect(ids).not.toContain('USA');
+      expect(result.structuredContent).not.toHaveProperty('notice');
+    },
+  );
+
+  it('triple-hyphen query "---" returns 0 codes with a miss notice', async () => {
+    serveExpanded();
+
+    const result = await runToolContract(oecdGetDimensionValues, {
+      flow_ref: FLOW_REF,
+      dimension_id: 'REF_AREA',
+      query: '---',
+    });
+
+    expect(result.structuredContent).toMatchObject({
+      code_count: 0,
+      codes: [],
+      effectiveQuery: '---',
+      notice: expect.stringContaining('No code in REF_AREA matches "---".'),
+    });
+  });
+
+  it('keeps code ID matching exact on hyphens (PA matches PA, A-B matches A-B, A B omits A-B)', async () => {
+    serveExpanded();
+
+    const pa = await runToolContract(oecdGetDimensionValues, {
+      flow_ref: FLOW_REF,
+      dimension_id: 'REF_AREA',
+      query: 'PA',
+    });
+    expect(
+      (pa.structuredContent as { codes: Array<{ id: string }> }).codes.map((c) => c.id),
+    ).toContain('PA');
+
+    const abHyphen = await runToolContract(oecdGetDimensionValues, {
+      flow_ref: FLOW_REF,
+      dimension_id: 'REF_AREA',
+      query: 'A-B',
+    });
+    expect(
+      (abHyphen.structuredContent as { codes: Array<{ id: string }> }).codes.map((c) => c.id),
+    ).toEqual(['A-B']);
+
+    const abSpace = await runToolContract(oecdGetDimensionValues, {
+      flow_ref: FLOW_REF,
+      dimension_id: 'REF_AREA',
+      query: 'A B',
+    });
+    expect(
+      (abSpace.structuredContent as { codes: Array<{ id: string }> }).codes.map((c) => c.id),
+    ).not.toContain('A-B');
+  });
+
+  it('keeps non-alias queries and direct Euro area free of alias or rewrite notices', async () => {
+    serveExpanded();
+
+    for (const [query, expectedIds] of [
+      ['Slovak', ['CSK_F', 'SVK']],
+      ['Viet Nam', ['VNM']],
+      ['Hong Kong', ['HKG']],
+      ['Korea', ['KOR', 'PRK']],
+      ['Congo', ['COD', 'COG']],
+      ['Euro area', ['E4M', 'EA', 'EA00', 'EA19', 'EA20', 'EA21', 'OECDXEA', 'OECDXUSAJPNEA17']],
+    ] as const) {
+      const result = await runToolContract(oecdGetDimensionValues, {
+        flow_ref: FLOW_REF,
+        dimension_id: 'REF_AREA',
+        query,
+      });
+
+      const sc = result.structuredContent as {
+        codes: Array<{ id: string }>;
+        notice?: string;
+      };
+      expect(sc.codes.map((c) => c.id)).toEqual([...expectedIds]);
+      expect(sc.notice).toBeUndefined();
+    }
+
+    for (const query of ['non-eurozone', 'eurozone countries', 'care long-term']) {
+      const result = await runToolContract(oecdGetDimensionValues, {
+        flow_ref: FLOW_REF,
+        dimension_id: 'REF_AREA',
+        query,
+      });
+
+      const sc = result.structuredContent as { codes: Array<{ id: string }>; notice: string };
+      expect(sc.codes).toEqual([]);
+      expect(sc.notice).toContain(`No code in REF_AREA matches "${query}".`);
+      expect(sc.notice).not.toContain('matched as');
+      expect(sc.notice).not.toContain('searched as');
+    }
+  });
+
+  it('omits LBN for "non-", omits index-0 OECD for "-oecd", and skips aliases for "-uk" and "us-"', async () => {
+    serveExpanded();
+
+    const nonDash = await runToolContract(oecdGetDimensionValues, {
+      flow_ref: FLOW_REF,
+      dimension_id: 'REF_AREA',
+      query: 'non-',
+    });
+    const nonIds = (nonDash.structuredContent as { codes: Array<{ id: string }> }).codes.map(
+      (c) => c.id,
+    );
+    expect(nonIds).toContain('AXOECD');
+    expect(nonIds).toContain('WXANNEX1');
+    expect(nonIds).not.toContain('LBN');
+
+    const dashOecd = await runToolContract(oecdGetDimensionValues, {
+      flow_ref: FLOW_REF,
+      dimension_id: 'REF_AREA',
+      query: '-oecd',
+    });
+    const dashOecdIds = (dashOecd.structuredContent as { codes: Array<{ id: string }> }).codes.map(
+      (c) => c.id,
+    );
+    expect(dashOecdIds).toContain('AXOECD');
+    expect(dashOecdIds).not.toContain('OECD');
+
+    for (const q of ['-uk', 'us-']) {
+      const res = await runToolContract(oecdGetDimensionValues, {
+        flow_ref: FLOW_REF,
+        dimension_id: 'REF_AREA',
+        query: q,
+      });
+      const sc = res.structuredContent as { codes: Array<{ id: string }>; notice: string };
+      expect(sc.codes).toEqual([]);
+      expect(sc.notice).not.toContain('matched as');
+    }
+  });
+});
+
+describe('oecdGetDimensionValues hyphen/whitespace label folding (#92)', () => {
+  let fake: ScriptedFetch | undefined;
+
+  function serveExpanded(): ScriptedFetch {
+    fake = installScriptedFetch((url) => {
+      if (url.includes('/codelist/OECD/CL_AREA/')) return json(EXPANDED_AREA_CODELIST_RESPONSE);
+      if (url.includes('/codelist/OECD.ELS.HD/CL_FINANCING_SCHEME/')) {
+        return json(FINANCING_SCHEME_CODELIST_RESPONSE);
+      }
+      if (url.includes('/codelist/OECD.ELS.HD/CL_HEALTH_FUNCTION/')) {
+        return json(HEALTH_FUNCTION_CODELIST_RESPONSE);
+      }
+      if (url.includes('/codelist/')) return json(CODELIST_RESPONSE);
+      return json(LABEL_FOLD_DSD_RESPONSE);
+    });
+    return fake;
+  }
+
+  beforeEach(() => {
+    vi.restoreAllMocks();
+    process.env.OECD_BASE_URL = FAKE_BASE;
+    process.env.OECD_TIMEOUT_MS = '5000';
+    initStructureService();
+  });
+
+  afterEach(() => {
+    const installed = fake;
+    fake = undefined;
+    installed?.restore();
+  });
+
+  it.each([
+    'out of pocket',
+    'out-of-pocket',
+    'out\u2013of\u2013pocket',
+    'out  of   pocket',
+    'out---of---pocket',
+  ])(
+    'matches hyphenated FINANCING_SCHEME labels for %j while preserving OECD spelling on both surfaces',
+    async (query) => {
+      serveExpanded();
+
+      const result = await runToolContract(oecdGetDimensionValues, {
+        flow_ref: FLOW_REF,
+        dimension_id: 'FINANCING_SCHEME',
+        query,
+      });
+
+      const sc = result.structuredContent as {
+        codes: Array<{ id: string; name: string }>;
+        effectiveQuery: string;
+        notice?: string;
+      };
+      expect(sc.codes).toEqual([
+        { id: 'HF2HF3', name: 'Voluntary schemes/household out-of-pocket payments' },
+        { id: 'HF3', name: 'Household out-of-pocket payments' },
+        { id: 'HF31', name: 'Out-of-pocket excluding cost-sharing' },
+      ]);
+      expect(sc.effectiveQuery).toBe(query);
+      expect(sc.notice).toBeUndefined();
+      const text = textOf(result);
+      expect(text).toContain('Voluntary schemes/household out-of-pocket payments');
+      expect(text).toContain('Household out-of-pocket payments');
+      expect(text).toContain('Out-of-pocket excluding cost-sharing');
+    },
+  );
+
+  it.each(['long term care', 'long-term care'])(
+    'matches hyphenated FUNCTION labels for %j while preserving OECD spelling',
+    async (query) => {
+      serveExpanded();
+
+      const result = await runToolContract(oecdGetDimensionValues, {
+        flow_ref: FLOW_REF,
+        dimension_id: 'FUNCTION',
+        query,
+      });
+
+      const sc = result.structuredContent as {
+        codes: Array<{ id: string; name: string }>;
+        notice?: string;
+      };
+      expect(sc.codes).toEqual([
+        { id: 'HC3', name: 'Long-term care (health)' },
+        { id: 'HCR1', name: 'Long-term care (social)' },
+        { id: 'LTC_TOT', name: 'Total long-term care expenditure' },
+      ]);
+      expect(sc.notice).toBeUndefined();
+      expect(textOf(result)).toContain('Long-term care (health)');
+    },
+  );
+
+  it('supports reverse direction (hyphenated query -> spaced label), Timor Leste without alias notice, and embedded newlines', async () => {
+    serveExpanded();
+
+    const usHyphen = await runToolContract(oecdGetDimensionValues, {
+      flow_ref: FLOW_REF,
+      dimension_id: 'REF_AREA',
+      query: 'united-states',
+    });
+    expect(
+      (usHyphen.structuredContent as { codes: Array<{ id: string; name: string }> }).codes,
+    ).toEqual([
+      { id: 'UMI', name: 'United States Minor Outlying Islands' },
+      { id: 'USA', name: 'United States' },
+      { id: 'VIR', name: 'United States Virgin Islands' },
+    ]);
+    expect(usHyphen.structuredContent).not.toHaveProperty('notice');
+
+    const household = await runToolContract(oecdGetDimensionValues, {
+      flow_ref: FLOW_REF,
+      dimension_id: 'FINANCING_SCHEME',
+      query: 'household-out-of-pocket',
+    });
+    expect(
+      (household.structuredContent as { codes: Array<{ id: string }> }).codes.map((c) => c.id),
+    ).toEqual(['HF2HF3', 'HF3']);
+
+    const timor = await runToolContract(oecdGetDimensionValues, {
+      flow_ref: FLOW_REF,
+      dimension_id: 'REF_AREA',
+      query: 'Timor Leste',
+    });
+    expect(timor.structuredContent).toMatchObject({
+      codes: [{ id: 'TLS', name: 'Timor-Leste' }],
+    });
+    expect(timor.structuredContent).not.toHaveProperty('notice');
+    expect(textOf(timor)).toContain('Timor-Leste');
+
+    const climate = await runToolContract(oecdGetDimensionValues, {
+      flow_ref: FLOW_REF,
+      dimension_id: 'REF_AREA',
+      query: 'Climate Change Parties',
+    });
+    expect(climate.structuredContent).toMatchObject({
+      codes: [
+        {
+          id: 'WXANNEX1',
+          name: 'Non-Annex I of the United Nations Framework Convention on Climate \nChange Parties',
+        },
+      ],
+    });
+    expect(climate.structuredContent).not.toHaveProperty('notice');
+  });
+
+  it.each([
+    ['South  Korea', 'KOR', 'Korea'],
+    ['South-Korea', 'KOR', 'Korea'],
+    ['South\u2013Korea', 'KOR', 'Korea'],
+    ['Congo-Brazzaville', 'COG', 'Congo'],
+    ['Congo\u2013Brazzaville', 'COG', 'Congo'],
+    ['Congo Brazzaville', 'COG', 'Congo'],
+    ['Congo  Brazzaville', 'COG', 'Congo'],
+  ])(
+    'resolves multi-space and hyphenated alias query %j to %s (%s)',
+    async (query, expectedId, expectedName) => {
+      serveExpanded();
+
+      const result = await runToolContract(oecdGetDimensionValues, {
+        flow_ref: FLOW_REF,
+        dimension_id: 'REF_AREA',
+        query,
+      });
+
+      const expectedNotice = `"${query}" matched as ${expectedId} (${expectedName}).`;
+      expect(result.structuredContent).toMatchObject({
+        codes: [{ id: expectedId, name: expectedName }],
+        effectiveQuery: query,
+        notice: expectedNotice,
+      });
+      expect(renderedOf(result)).toContain(expectedNotice);
+    },
+  );
+
+  describe('label separator folding timing', () => {
+    const BASE_CHARS = 5_000;
+    const SIZES = [10_000, 20_000, 40_000, 80_000, 160_000, 320_000];
+    const TRIALS = 5;
+    const CHARS_PER_MEASUREMENT = 640_000;
+    const CPU_CEILING_US = 100_000;
+
+    async function cpuPerCallUs(
+      text: string,
+      run: (input: string) => Promise<void>,
+    ): Promise<number> {
+      const calls = Math.max(1, Math.round(CHARS_PER_MEASUREMENT / text.length));
+      const start = process.threadCpuUsage();
+      for (let i = 0; i < calls; i++) await run(text);
+      const { user, system } = process.threadCpuUsage(start);
+      return (user + system) / calls;
+    }
+
+    it.each([
+      ['long hyphen runs', (n: number) => `a${'-'.repeat(n - 2)}b`],
+      ['alternating hyphens and spaces', (n: number) => `a${'- '.repeat(n / 2)}b`],
+      [
+        'unclosed opener plus long separator run',
+        (n: number) => `${'('.repeat(n / 4)}${'- '.repeat((3 * n) / 8)}z`,
+      ],
+      ['one long line ending in a newline', (n: number) => `${'§1 x'.repeat(n / 4)}\ny`],
+      ['breaks throughout', (n: number) => `a${'  \r\n'.repeat(n / 4)}b`],
+    ])(
+      'query folding stays linear on %s',
+      async (_shape, build) => {
+        serveExpanded();
+        // Warm structure + codelist cache once before measuring query folding CPU.
+        const ctx = createMockContext({ errors: oecdGetDimensionValues.errors });
+        await oecdGetDimensionValues.handler(
+          oecdGetDimensionValues.input.parse({
+            flow_ref: FLOW_REF,
+            dimension_id: 'FREQ',
+            query: 'warm',
+          }),
+          ctx,
+        );
+
+        const run = async (query: string): Promise<void> => {
+          const callCtx = createMockContext({ errors: oecdGetDimensionValues.errors });
+          const res = await oecdGetDimensionValues.handler(
+            oecdGetDimensionValues.input.parse({
+              flow_ref: FLOW_REF,
+              dimension_id: 'FREQ',
+              query,
+            }),
+            callCtx,
+          );
+          expect(res.code_count).toBe(0);
+        };
+
+        const base = build(BASE_CHARS);
+        for (const size of SIZES) {
+          const sample = build(size);
+          let leastGrowth = Number.POSITIVE_INFINITY;
+          let leastCpu = Number.POSITIVE_INFINITY;
+          for (let trial = 0; trial < TRIALS; trial++) {
+            const baseline = await cpuPerCallUs(base, run);
+            const cpu = await cpuPerCallUs(sample, run);
+            leastGrowth = Math.min(leastGrowth, cpu / baseline);
+            leastCpu = Math.min(leastCpu, cpu);
+          }
+          expect(leastGrowth, `growth at ${size} characters`).toBeLessThan(4 * (size / BASE_CHARS));
+          expect(leastCpu, `CPU per call at ${size} characters`).toBeLessThan(CPU_CEILING_US);
+        }
+      },
+      0,
+    );
+  });
+});
+
+describe('oecdGetDimensionValues expanded country aliases & Eurozone rewrite (#93)', () => {
+  let fake: ScriptedFetch | undefined;
+
+  function serveExpanded(
+    availability?: ScriptedAnswer,
+    areaOverride?: typeof EXPANDED_AREA_CODELIST_RESPONSE,
+  ): ScriptedFetch {
+    fake = installScriptedFetch((url) => {
+      if (url.includes('/availableconstraint/')) {
+        if (!availability) throw new Error(`Unexpected availability request: ${url}`);
+        return availability;
+      }
+      if (url.includes('/codelist/OECD/CL_AREA/')) {
+        return json(areaOverride ?? EXPANDED_AREA_CODELIST_RESPONSE);
+      }
+      if (url.includes('/codelist/')) return json(CODELIST_RESPONSE);
+      return json(LABEL_FOLD_DSD_RESPONSE);
+    });
+    return fake;
+  }
+
+  beforeEach(() => {
+    vi.restoreAllMocks();
+    process.env.OECD_BASE_URL = FAKE_BASE;
+    process.env.OECD_TIMEOUT_MS = '5000';
+    initStructureService();
+  });
+
+  afterEach(() => {
+    const installed = fake;
+    fake = undefined;
+    installed?.restore();
+  });
+
+  it.each([
+    ['Slovakia', 'SVK', 'Slovak Republic', ['SVK', 'CSK_F']],
+    ['Taiwan', 'TWN', 'Chinese Taipei', ['TWN']],
+    ['Vietnam', 'VNM', 'Viet Nam', ['VNM']],
+    ['Britain', 'GBR', 'United Kingdom', ['GBR', 'GBRXUKN']],
+    ['U.K.', 'GBR', 'United Kingdom', ['GBR']],
+    ['U.S.', 'USA', 'United States', ['USA']],
+    ['U.S.A.', 'USA', 'United States', ['USA']],
+    ['United States of America', 'USA', 'United States', ['USA']],
+    ['UAE', 'ARE', 'United Arab Emirates', ['ARE']],
+    ['Ivory Coast', 'CIV', 'Côte d’Ivoire', ['CIV']],
+    ['Laos', 'LAO', 'Lao People’s Democratic Republic', ['LAO']],
+    ['Cape Verde', 'CPV', 'Cabo Verde', ['CPV']],
+    ['Swaziland', 'SWZ', 'Eswatini', ['SWZ']],
+    ['Burma', 'MMR', 'Myanmar', ['MMR']],
+    ['East Timor', 'TLS', 'Timor-Leste', ['TLS']],
+    ['Palestine', 'PSE', 'Palestinian Authority or West Bank and Gaza Strip', ['PSE']],
+    ['DR Congo', 'COD', 'Democratic Republic of the Congo', ['COD']],
+    ['Democratic Republic of Congo', 'COD', 'Democratic Republic of the Congo', ['COD']],
+    ['The Gambia', 'GMB', 'Gambia', ['GMB']],
+    ['St Lucia', 'LCA', 'Saint Lucia', ['LCA']],
+    ['St. Lucia', 'LCA', 'Saint Lucia', ['LCA']],
+    ['St Kitts', 'KNA', 'Saint Kitts and Nevis', ['KNA']],
+    ['St. Kitts', 'KNA', 'Saint Kitts and Nevis', ['KNA']],
+    ['St Vincent', 'VCT', 'Saint Vincent and the Grenadines', ['VCT']],
+    ['St. Vincent', 'VCT', 'Saint Vincent and the Grenadines', ['VCT']],
+    ['The Netherlands', 'NLD', 'Netherlands', ['NLD']],
+    ['Republic of Korea', 'KOR', 'Korea', ['KOR', 'PRK']],
+    ['Republic of the Congo', 'COG', 'Congo', ['COG', 'COD']],
+    ['Congo-Brazzaville', 'COG', 'Congo', ['COG']],
+  ])(
+    'resolves new alias %j to %s (%s) first without duplicates on both surfaces',
+    async (query, expectedId, expectedName, expectedIds) => {
+      serveExpanded();
+
+      const result = await runToolContract(oecdGetDimensionValues, {
+        flow_ref: FLOW_REF,
+        dimension_id: 'REF_AREA',
+        query,
+      });
+
+      const expectedNotice = `"${query}" matched as ${expectedId} (${expectedName}).`;
+      const sc = result.structuredContent as {
+        codes: Array<{ id: string; name: string }>;
+        code_count: number;
+        effectiveQuery: string;
+        notice: string;
+      };
+      expect(sc.codes.map((c) => c.id)).toEqual(expectedIds);
+      expect(sc.codes[0]).toEqual({ id: expectedId, name: expectedName });
+      expect(sc.code_count).toBe(expectedIds.length);
+      expect(sc.effectiveQuery).toBe(query);
+      expect(sc.notice).toBe(expectedNotice);
+      expect(textOf(result)).toContain(`| ${expectedId} | ${expectedName} |`);
+      expect(renderedOf(result)).toContain(expectedNotice);
+    },
+  );
+
+  it('resolves trimmed, case-folded, and hyphen/multi-space variants of new aliases', async () => {
+    serveExpanded();
+
+    const uk = await runToolContract(oecdGetDimensionValues, {
+      flow_ref: FLOW_REF,
+      dimension_id: 'REF_AREA',
+      query: '  u.k.  ',
+    });
+    expect(uk.structuredContent).toMatchObject({
+      codes: [{ id: 'GBR', name: 'United Kingdom' }],
+      effectiveQuery: 'u.k.',
+      notice: '"u.k." matched as GBR (United Kingdom).',
+    });
+
+    const stLucia = await runToolContract(oecdGetDimensionValues, {
+      flow_ref: FLOW_REF,
+      dimension_id: 'REF_AREA',
+      query: '  st.  lucia  ',
+    });
+    expect(stLucia.structuredContent).toMatchObject({
+      codes: [{ id: 'LCA', name: 'Saint Lucia' }],
+      effectiveQuery: 'st.  lucia',
+      notice: '"st.  lucia" matched as LCA (Saint Lucia).',
+    });
+
+    const drCongo = await runToolContract(oecdGetDimensionValues, {
+      flow_ref: FLOW_REF,
+      dimension_id: 'REF_AREA',
+      query: 'dr-congo',
+    });
+    expect(drCongo.structuredContent).toMatchObject({
+      codes: [{ id: 'COD', name: 'Democratic Republic of the Congo' }],
+      effectiveQuery: 'dr-congo',
+      notice: '"dr-congo" matched as COD (Democratic Republic of the Congo).',
+    });
+  });
+
+  it('falls back to substring matches without an alias notice when available_only excludes the alias target', async () => {
+    serveExpanded(json(availabilityOf({ REF_AREA: ['CSK_F', 'USA'], FREQ: ['A'] }, 10)));
+
+    const result = await runToolContract(oecdGetDimensionValues, {
+      flow_ref: FLOW_REF,
+      dimension_id: 'REF_AREA',
+      available_only: true,
+      query: 'Slovakia',
+    });
+
+    expect(result.structuredContent).toMatchObject({
+      available_only: true,
+      codes: [{ id: 'CSK_F', name: 'Former Czechoslovakia' }],
+      code_count: 1,
+      effectiveQuery: 'Slovakia',
+    });
+    expect(result.structuredContent).not.toHaveProperty('notice');
+  });
+
+  it.each(['Eurozone', 'Euro-zone', 'Euro zone', '  Euro\u2013zone  ', 'Euro  zone'])(
+    'rewrites %j to "euro area" with matching codes in codelist order and rewrite notice on both surfaces',
+    async (query) => {
+      serveExpanded();
+
+      const expectedEuroIds = [
+        'E4M',
+        'EA',
+        'EA00',
+        'EA19',
+        'EA20',
+        'EA21',
+        'OECDXEA',
+        'OECDXUSAJPNEA17',
+      ];
+      const result = await runToolContract(oecdGetDimensionValues, {
+        flow_ref: FLOW_REF,
+        dimension_id: 'REF_AREA',
+        query,
+      });
+
+      const trimmed = query.trim();
+      const expectedNotice = `"${trimmed}" searched as "euro area".`;
+      const sc = result.structuredContent as {
+        codes: Array<{ id: string; name: string }>;
+        code_count: number;
+        effectiveQuery: string;
+        notice: string;
+      };
+      expect(sc.codes.map((c) => c.id)).toEqual(expectedEuroIds);
+      expect(sc.code_count).toBe(expectedEuroIds.length);
+      expect(sc.effectiveQuery).toBe(trimmed);
+      expect(sc.notice).toBe(expectedNotice);
+      expect(textOf(result)).toContain('| EA | Euro area |');
+      expect(renderedOf(result)).toContain(expectedNotice);
+    },
+  );
+
+  it('combines Eurozone rewrite notice with pagination, offset past end, and limit clamp on both surfaces', async () => {
+    serveExpanded();
+
+    const paged = await runToolContract(oecdGetDimensionValues, {
+      flow_ref: FLOW_REF,
+      dimension_id: 'REF_AREA',
+      query: 'Eurozone',
+      limit: 2,
+      offset: 1,
+    });
+    const pagedNotice =
+      '"Eurozone" searched as "euro area". Showing codes 2–3 of 8. Advance offset to 3 for the next page.';
+    expect(paged.structuredContent).toMatchObject({
+      codes: [
+        { id: 'EA', name: 'Euro area' },
+        { id: 'EA00', name: 'Euro area (evolving composition)' },
+      ],
+      code_count: 2,
+      totalCount: 8,
+      effectiveQuery: 'Eurozone',
+      notice: pagedNotice,
+    });
+    expect(renderedOf(paged)).toContain(pagedNotice);
+
+    const pastEnd = await runToolContract(oecdGetDimensionValues, {
+      flow_ref: FLOW_REF,
+      dimension_id: 'REF_AREA',
+      query: 'Eurozone',
+      offset: 20,
+    });
+    expect(pastEnd.structuredContent).toMatchObject({
+      codes: [],
+      code_count: 0,
+      totalCount: 8,
+      effectiveQuery: 'Eurozone',
+      notice:
+        '"Eurozone" searched as "euro area". Offset 20 is past the 8 matching codes — lower offset to page back into the list.',
+    });
+
+    const clamped = await runToolContract(oecdGetDimensionValues, {
+      flow_ref: FLOW_REF,
+      dimension_id: 'REF_AREA',
+      query: 'Eurozone',
+      limit: 20_000,
+    });
+    const clampedNotice = `${CLAMP_20000} "Eurozone" searched as "euro area".`;
+    expect(clamped.structuredContent).toMatchObject({
+      code_count: 8,
+      notice: clampedNotice,
+    });
+    expect(textOf(clamped)).toContain(CLAMP_20000);
+    expect(textOf(clamped)).not.toContain('\\`limit\\`');
+    expect(renderedOf(clamped)).toContain(clampedNotice.replace('`limit`', 'limit'));
+  });
+
+  it('keeps Eurozone rewrite loosening-only when a codelist also or exclusively carries a direct Eurozone entry', async () => {
+    const bothCodelist = {
+      data: {
+        codelists: [
+          {
+            codes: [
+              { id: 'EA', name: 'Euro area' },
+              { id: 'EZ', name: 'Eurozone' },
+              { id: 'EA20', name: 'Euro area (20 countries)' },
+            ],
+          },
+        ],
+      },
+    };
+    serveExpanded(undefined, bothCodelist);
+
+    const both = await runToolContract(oecdGetDimensionValues, {
+      flow_ref: FLOW_REF,
+      dimension_id: 'REF_AREA',
+      query: 'Eurozone',
+    });
+    expect(both.structuredContent).toMatchObject({
+      codes: [
+        { id: 'EA', name: 'Euro area' },
+        { id: 'EZ', name: 'Eurozone' },
+        { id: 'EA20', name: 'Euro area (20 countries)' },
+      ],
+      effectiveQuery: 'Eurozone',
+      notice: '"Eurozone" searched as "euro area".',
+    });
+
+    fake?.restore();
+    initStructureService();
+    const directOnlyCodelist = {
+      data: {
+        codelists: [
+          {
+            codes: [
+              { id: 'EZ', name: 'Eurozone' },
+              { id: 'USA', name: 'United States' },
+            ],
+          },
+        ],
+      },
+    };
+    serveExpanded(undefined, directOnlyCodelist);
+
+    const directOnly = await runToolContract(oecdGetDimensionValues, {
+      flow_ref: FLOW_REF,
+      dimension_id: 'REF_AREA',
+      query: 'Eurozone',
+    });
+    expect(directOnly.structuredContent).toMatchObject({
+      codes: [{ id: 'EZ', name: 'Eurozone' }],
+      effectiveQuery: 'Eurozone',
+    });
+    expect(directOnly.structuredContent).not.toHaveProperty('notice');
+  });
+
+  it.each(['Ivory Coast', 'Eurozone', 'Euro-zone', 'Euro zone'])(
+    'suppresses alias and rewrite notices on 0-match non-area dimension, parent miss, and available_only miss for %j',
+    async (query) => {
+      serveExpanded(json(availabilityOf({ REF_AREA: ['USA', 'FRA', 'KOR'], FREQ: ['A'] }, 10)));
+
+      const nonArea = await runToolContract(oecdGetDimensionValues, {
+        flow_ref: FLOW_REF,
+        dimension_id: 'FREQ',
+        query,
+      });
+      const nonAreaNotice = (nonArea.structuredContent as { notice: string }).notice;
+      expect(nonArea.structuredContent).toMatchObject({ code_count: 0, codes: [] });
+      expect(nonAreaNotice).toContain(`No code in FREQ matches "${query}".`);
+      expect(nonAreaNotice).not.toContain('matched as');
+      expect(nonAreaNotice).not.toContain('searched as');
+
+      const parentMiss = await runToolContract(oecdGetDimensionValues, {
+        flow_ref: FLOW_REF,
+        dimension_id: 'REF_AREA',
+        parent: 'FRA',
+        query,
+      });
+      const parentNotice = (parentMiss.structuredContent as { notice: string }).notice;
+      expect(parentMiss.structuredContent).toMatchObject({ code_count: 0, codes: [] });
+      expect(parentNotice).toContain(`No code in REF_AREA with parent "FRA" matches "${query}".`);
+      expect(parentNotice).not.toContain('matched as');
+      expect(parentNotice).not.toContain('searched as');
+
+      const availMiss = await runToolContract(oecdGetDimensionValues, {
+        flow_ref: FLOW_REF,
+        dimension_id: 'REF_AREA',
+        available_only: true,
+        query,
+      });
+      const availNotice = (availMiss.structuredContent as { notice: string }).notice;
+      expect(availMiss.structuredContent).toMatchObject({
+        available_only: true,
+        code_count: 0,
+        codes: [],
+      });
+      expect(availNotice).toContain(`No code in REF_AREA matches "${query}".`);
+      expect(availNotice).not.toContain('matched as');
+      expect(availNotice).not.toContain('searched as');
+    },
+  );
+
+  it.each(['-eurozone', 'eurozone-'])(
+    'does not trigger the Eurozone rewrite for un-trimmed boundary query %j',
+    async (query) => {
+      serveExpanded();
+
+      const result = await runToolContract(oecdGetDimensionValues, {
+        flow_ref: FLOW_REF,
+        dimension_id: 'REF_AREA',
+        query,
+      });
+      const sc = result.structuredContent as { codes: Array<{ id: string }>; notice: string };
+      expect(sc.codes).toEqual([]);
+      expect(sc.notice).not.toContain('searched as');
+    },
+  );
+
+  it('documents hyphen/whitespace label folding, expanded aliases, and Eurozone rewrite in tool schemas', () => {
+    const queryDesc = oecdGetDimensionValues.input.shape.query.description ?? '';
+    expect(queryDesc).toMatch(/hyphen/i);
+    expect(queryDesc).toMatch(/Eurozone/);
+    expect(queryDesc).toMatch(/euro area/);
+
+    const noticeDesc = oecdGetDimensionValues.enrichment?.notice?.description ?? '';
+    expect(noticeDesc).toMatch(/rewrite|Eurozone/i);
+  });
+
+  it('#95: resolves archived OECD dataflow via /archive/rest, emits archived: true and joins non-updated notice after limit clamp notice', async () => {
+    const http = createFetchMock();
+    http.install();
+    try {
+      const archiveRoot = `${FAKE_BASE}/archive/rest`;
+      http.route(
+        {
+          match: `${archiveRoot}/dataflow/OECD/DF_EO83_OUTLOOK83?references=datastructure`,
+          respond: () =>
+            cacheableJson({
+              data: {
+                dataflows: [{ agencyID: 'OECD', id: 'DF_EO83_OUTLOOK83', version: '1.0' }],
+                dataStructures: [
+                  {
+                    id: 'DSD_EO83_OUTLOOK83',
+                    dataStructureComponents: {
+                      dimensionList: {
+                        dimensions: [
+                          {
+                            id: 'LOCATION',
+                            position: 0,
+                            localRepresentation: {
+                              enumeration:
+                                'urn:sdmx:org.sdmx.infomodel.codelist.Codelist=OECD:CL_EO83_OUTLOOK83__LOCATION(1.0)',
+                            },
+                          },
+                        ],
+                      },
+                    },
+                  },
+                ],
+              },
+            }),
+        },
+        {
+          match: `${archiveRoot}/codelist/OECD/CL_EO83_OUTLOOK83__LOCATION/1.0`,
+          respond: () =>
+            cacheableJson({
+              data: {
+                codelists: [
+                  {
+                    id: 'CL_EO83_OUTLOOK83__LOCATION',
+                    codes: [
+                      { id: 'USA', name: 'United States' },
+                      { id: 'FRA', name: 'France', parent: 'EUR' },
+                    ],
+                  },
+                ],
+              },
+            }),
+        },
+      );
+
+      initStructureService();
+      const res = await runToolContract(oecdGetDimensionValues, {
+        flow_ref: 'oecd,DF_EO83_OUTLOOK83',
+        dimension_id: 'LOCATION',
+        limit: 99_999,
+      });
+      expect(res.isError).toBeFalsy();
+      expect(res.structuredContent).toMatchObject({
+        flow_ref: 'oecd,DF_EO83_OUTLOOK83',
+        archived: true,
+        version: '1.0',
+        codes: [
+          { id: 'USA', name: 'United States' },
+          { id: 'FRA', name: 'France', parent: 'EUR' },
+        ],
+      });
+      const notice = (res.structuredContent as { notice: string }).notice;
+      // Limit clamp notice stays first so renderNoticeMarkdown preserves `limit` code span
+      expect(notice).toMatch(
+        /^`limit` 99999 is above the per-call maximum of 10000; served 10000\. This is an archived OECD dataflow that OECD no longer updates\.$/,
+      );
+      const text = res.content.map((b) => (b as { text?: string }).text ?? '').join('\n');
+      expect(text).toContain('Status: archived (no longer updated by OECD)');
+      expect(text).toContain('`limit` 99999');
+      expect(text).not.toContain('\\`limit\\`');
+      expect(text).toContain('This is an archived OECD dataflow that OECD no longer updates.');
+    } finally {
+      http.restore();
+    }
   });
 });

@@ -7,12 +7,12 @@
 import { tool, z } from '@cyanheads/mcp-ts-core';
 import { JsonRpcErrorCode } from '@cyanheads/mcp-ts-core/errors';
 import { escapeMarkdownInline } from '@cyanheads/mcp-ts-core/utils';
-import { SDMX_KEY_SAFE } from '@/services/oecd-data/oecd-data-service.js';
 import { upstreamRefusal } from '@/services/oecd-http/oecd-http.js';
 import { UpstreamBudget } from '@/services/oecd-http/upstream-budget.js';
 import {
   type AvailabilityOutcome,
   availabilityKey,
+  codesWithData,
   describeFindings,
   diagnoseKey,
   dotOnlyKeyNotice,
@@ -23,34 +23,145 @@ import {
 } from '@/services/oecd-structure/availability.js';
 import { dataflowVersionInput } from '@/services/oecd-structure/dataflow-version.js';
 import {
+  ARCHIVED_DATAFLOW_NOTICE,
   formatFlowRef,
   getStructureService,
   isDataflowNotFound,
   parseFlowRef,
 } from '@/services/oecd-structure/oecd-structure-service.js';
 import type { OecdCode, OecdDataStructure } from '@/services/oecd-structure/types.js';
+import { literalOptions, renderNoticeBlockquote, SDMX_KEY_SAFE } from '@/utils/code-span.js';
 import { applyCountLimit, type CountLimit, countLimitSchema } from '@/utils/count-limit.js';
 import { foldText } from '@/utils/fold-text.js';
 import { formatTable } from '@/utils/format-table.js';
 
+const LABEL_SEPARATORS = /[-\s]+/g;
+
+/**
+ * Collapse ASCII hyphens (including Unicode dashes folded by `foldText`) and
+ * whitespace runs into a single space for label substring matching and
+ * alias/rewrite lookup, without trimming leading or trailing separators.
+ */
+function foldLabel(folded: string): string {
+  return folded.replace(LABEL_SEPARATORS, ' ');
+}
+
 /**
  * Common country names whose OECD `CL_AREA` labels do not match by substring
- * (e.g. `KOR` is labeled `Korea`, `TUR` is `Türkiye`, `CZE` is `Czechia`).
- * Keyed by `foldText`-normalized name; resolved only when the whole trimmed,
- * folded query matches a key and the target code is present in the post-filter
- * candidate list. `USA` is omitted because `query` already matches code IDs directly.
+ * (e.g. `KOR` is labeled `Korea`, `TUR` is `Türkiye`, `CZE` is `Czechia`, `SVK`
+ * is `Slovak Republic`). Keyed by `foldLabel(foldText(...))` so hyphen and
+ * whitespace variants (`South-Korea`, `South  Korea`, `Congo–Brazzaville`,
+ * `Congo Brazzaville`) resolve through one entry, while un-trimmed leading or
+ * trailing separators (`-uk`, `us-`) never match a key. Resolved only when the
+ * whole trimmed, normalized query matches a key and the target code is present
+ * in the post-filter candidate list. `USA` is omitted because `query` already
+ * matches code IDs directly.
  */
 const COUNTRY_QUERY_ALIASES: ReadonlyMap<string, string> = new Map([
   ['south korea', 'KOR'],
   ['north korea', 'PRK'],
+  ['republic of korea', 'KOR'],
   ['turkey', 'TUR'],
   ['czech republic', 'CZE'],
+  ['slovakia', 'SVK'],
+  ['taiwan', 'TWN'],
+  ['vietnam', 'VNM'],
   ['uk', 'GBR'],
+  ['u.k.', 'GBR'],
+  ['britain', 'GBR'],
   ['great britain', 'GBR'],
   ['us', 'USA'],
+  ['u.s.', 'USA'],
+  ['u.s.a.', 'USA'],
   ['america', 'USA'],
+  ['united states of america', 'USA'],
+  ['uae', 'ARE'],
   ['holland', 'NLD'],
+  ['the netherlands', 'NLD'],
+  ['ivory coast', 'CIV'],
+  ['laos', 'LAO'],
+  ['cape verde', 'CPV'],
+  ['swaziland', 'SWZ'],
+  ['burma', 'MMR'],
+  ['east timor', 'TLS'],
+  ['palestine', 'PSE'],
+  ['dr congo', 'COD'],
+  ['democratic republic of congo', 'COD'],
+  ['republic of the congo', 'COG'],
+  ['congo brazzaville', 'COG'],
+  ['the gambia', 'GMB'],
+  ['st lucia', 'LCA'],
+  ['st. lucia', 'LCA'],
+  ['st kitts', 'KNA'],
+  ['st. kitts', 'KNA'],
+  ['st vincent', 'VCT'],
+  ['st. vincent', 'VCT'],
 ]);
+
+/**
+ * Common group queries that map to an OECD label phrase rather than a single
+ * code (`Eurozone`, `Euro-zone`, `Euro zone` → `"euro area"`, covering `EA`,
+ * `EA19`, `EA20`, etc.). Keyed by `foldLabel(foldText(...))`; loosening-only —
+ * direct matches stay alongside rewritten matches in codelist order, and the
+ * rewrite notice fires only when the rewritten search matches at least one code.
+ */
+const QUERY_REWRITES: ReadonlyMap<string, string> = new Map([
+  ['eurozone', 'euro area'],
+  ['euro zone', 'euro area'],
+]);
+
+interface QueryMatchResult {
+  aliased: OecdCode | undefined;
+  matched: readonly OecdCode[];
+  rewriteTerm: string | undefined;
+}
+
+/**
+ * Filter post-`parent` codes by a trimmed caller query, applying Unicode folding,
+ * hyphen/whitespace equivalence on labels (falling back to exact `foldText` for
+ * separator-only queries), country-name aliases, and loosening-only query rewrites.
+ */
+function filterCodesByQuery(codes: readonly OecdCode[], filter: string): QueryMatchResult {
+  if (!filter) return { matched: codes, aliased: undefined, rewriteTerm: undefined };
+  const term = foldText(filter);
+  if (!term) return { matched: [], aliased: undefined, rewriteTerm: undefined };
+
+  const labelTerm = foldLabel(term);
+  const useLabelFold = labelTerm.trim().length > 0;
+  const lookupKey = useLabelFold ? labelTerm : '';
+  const aliasCodeId = lookupKey ? COUNTRY_QUERY_ALIASES.get(lookupKey) : undefined;
+  const aliased = aliasCodeId !== undefined ? codes.find((c) => c.id === aliasCodeId) : undefined;
+  const rewriteTarget = lookupKey ? QUERY_REWRITES.get(lookupKey) : undefined;
+
+  let rewriteMatched = false;
+  let rest: OecdCode[];
+  if (rewriteTarget !== undefined) {
+    const rewriteLabelTerm = foldLabel(rewriteTarget);
+    rest = [];
+    for (const c of codes) {
+      if (c.id === aliased?.id) continue;
+      const foldedId = foldText(c.id);
+      const labelName = foldLabel(foldText(c.name));
+      const directMatch = foldedId.includes(term) || labelName.includes(labelTerm);
+      const rewriteHit = foldedId.includes(rewriteTarget) || labelName.includes(rewriteLabelTerm);
+      if (rewriteHit) rewriteMatched = true;
+      if (directMatch || rewriteHit) rest.push(c);
+    }
+  } else {
+    rest = codes.filter((c) => {
+      if (c.id === aliased?.id) return false;
+      if (foldText(c.id).includes(term)) return true;
+      const foldedName = foldText(c.name);
+      return useLabelFold ? foldLabel(foldedName).includes(labelTerm) : foldedName.includes(term);
+    });
+  }
+
+  return {
+    matched: aliased !== undefined ? [aliased, ...rest] : rest,
+    aliased,
+    rewriteTerm: rewriteMatched ? rewriteTarget : undefined,
+  };
+}
 
 /**
  * A page of codes: 50 by default, at most 10,000 — about 1 MB per surface at
@@ -58,19 +169,6 @@ const COUNTRY_QUERY_ALIASES: ReadonlyMap<string, string> = new Map([
  * longer labels. The largest codelist on record holds 1,164.
  */
 const LIMIT: CountLimit = { cap: 10_000, defaultValue: 50, tool: 'oecd_get_dimension_values' };
-
-/**
- * The codelist narrowed to the codes with data, in codelist order, followed by
- * any code with data the codelist does not list, labelled by its own id.
- */
-function codesWithData(codelist: readonly OecdCode[], withData: readonly string[]): OecdCode[] {
-  const wanted = new Set(withData);
-  const listed = new Set(codelist.map((c) => c.id));
-  return [
-    ...codelist.filter((c) => wanted.has(c.id)),
-    ...withData.filter((id) => !listed.has(id)).map((id) => ({ id, name: id })),
-  ];
-}
 
 /** What the availability record says about the key, as notice sentences. */
 function keyNotes(
@@ -126,7 +224,7 @@ export const oecdGetDimensionValues = tool('oecd_get_dimension_values', {
       .string()
       .optional()
       .describe(
-        'Substring matched against both the code and its label — insensitive to letter case, accents, curly apostrophes, Unicode dashes, and non-breaking spaces, so "PA" and "percent" each reach "PA" / "Percent per annum", "turkiye" reaches "Türkiye", and "Cote d\'Ivoire" reaches "Côte d’Ivoire". Also resolves common country-name aliases (e.g. "South Korea" → KOR, "Turkey" → TUR, "UK" → GBR, "US" / "America" → USA, "Czech Republic" → CZE, "Holland" → NLD) when the target code is present in the filtered list. Applied after available_only, key, and parent. Omit to page the full matching list.',
+        'Substring matched against both the code and its label — insensitive to letter case, accents, curly apostrophes, Unicode dashes, and non-breaking spaces, and treats hyphens and whitespace runs as equivalent on labels (so "out of pocket" reaches "Out-of-pocket", "PA" and "percent" each reach "PA" / "Percent per annum", "turkiye" reaches "Türkiye", and "Cote d\'Ivoire" reaches "Côte d’Ivoire"; code IDs stay exact on hyphens). Also resolves common country-name aliases (e.g. "South Korea" → KOR, "Slovakia" → SVK, "Taiwan" → TWN, "Vietnam" → VNM, "Turkey" → TUR, "UK" / "Britain" → GBR, "US" / "America" → USA, "Czech Republic" → CZE, "Holland" → NLD, "Ivory Coast" → CIV) and rewrites "Eurozone" / "Euro-zone" / "Euro zone" to "euro area" when matching codes exist in the filtered list. Applied after available_only, key, and parent. Omit to page the full matching list.',
       ),
     available_only: z
       .boolean()
@@ -164,6 +262,12 @@ export const oecdGetDimensionValues = tool('oecd_get_dimension_values', {
   }),
   output: z.object({
     flow_ref: z.string().describe('The flow reference this dimension belongs to.'),
+    archived: z
+      .boolean()
+      .optional()
+      .describe(
+        'True when this dataflow is served from OECD’s archive service (/archive/rest) and is no longer updated by OECD; omitted (never false) on active dataflows.',
+      ),
     version: z.string().optional().describe('Resolved dataflow edition.'),
     dimension_id: z.string().describe('The dimension whose codes are listed.'),
     codes: z
@@ -226,7 +330,7 @@ export const oecdGetDimensionValues = tool('oecd_get_dimension_values', {
       .string()
       .optional()
       .describe(
-        'Present when the page needs explaining — a limit above the per-call maximum, availability that could not be read, a key that matches no series or pins a code that matches only by letter case, a dimension with no codelist, a country-name alias matched on query, a parent filter or query that matched nothing, or codes beyond the page. One string when several apply; states how to reach the rest.',
+        'Present when the page needs explaining — a limit above the per-call maximum, an archived dataflow OECD no longer updates, availability that could not be read, a key that matches no series or pins a code that matches only by letter case, a dimension with no codelist, a country-name alias or query rewrite (e.g. "Eurozone" → "euro area") matched on query, a parent filter or query that matched nothing, or codes beyond the page. One string when several apply; states how to reach the rest.',
       ),
     effectiveQuery: z
       .string()
@@ -241,8 +345,8 @@ export const oecdGetDimensionValues = tool('oecd_get_dimension_values', {
   },
   enrichmentTrailer: {
     // The notice is stored as written — it carries the caller's query and key and
-    // OECD's codes — and escaped only where content[] renders it as Markdown.
-    notice: { render: (notice) => `> ${escapeMarkdownInline(notice ?? '')}` },
+    // OECD's codes — and formatted only where content[] renders it as Markdown.
+    notice: { render: renderNoticeBlockquote },
   },
   errors: [
     {
@@ -366,6 +470,8 @@ export const oecdGetDimensionValues = tool('oecd_get_dimension_values', {
       throw ctx.fail(
         'invalid_key',
         `Key "${key}" holds a character outside the SDMX key set — letters, digits, ".", "+", "_", "-", and "%"`,
+        undefined,
+        literalOptions([key]),
       );
     }
     const bounds = validatePeriodBounds(input.start_period, input.end_period);
@@ -428,6 +534,8 @@ export const oecdGetDimensionValues = tool('oecd_get_dimension_values', {
         timeDim
           ? `${timeDim.id} is the time dimension of ${flowRef} and has no codelist; pass available_only: true with any other dimension for its time_range`
           : `Dimension "${dimensionId}" not found in dataflow ${flowRef}`,
+        undefined,
+        literalOptions([timeDim ? timeDim.id : dimensionId]),
       );
     }
 
@@ -441,6 +549,8 @@ export const oecdGetDimensionValues = tool('oecd_get_dimension_values', {
           checked.reason === 'too_short'
             ? `Key "${key}" has ${checked.segmentCount} ${checked.segmentCount === 1 ? 'segment' : 'segments'}, but ${flowRef} has ${checked.dimensionCount} dimensions — one segment each, empty for a wildcard`
             : `Key "${key}" has ${checked.segmentCount} segments, but ${flowRef} has ${checked.dimensionCount} dimensions — time is not a key segment; pass time filters via start_period / end_period`,
+          undefined,
+          literalOptions([key]),
         );
       }
       normalizedKey = checked.key;
@@ -508,6 +618,7 @@ export const oecdGetDimensionValues = tool('oecd_get_dimension_values', {
     /** One notice — the framework keeps only the last one written. */
     const notes: string[] = [];
     if (limit.notice) notes.push(limit.notice);
+    if (dsd.archived) notes.push(ARCHIVED_DATAFLOW_NOTICE);
     if (read?.kind === 'failed') {
       notes.push(
         codelist
@@ -541,25 +652,15 @@ export const oecdGetDimensionValues = tool('oecd_get_dimension_values', {
     const byParent =
       parentFilter !== undefined ? codes.filter((c) => c.parent === parentFilter) : codes;
     const filter = input.query?.trim() ?? '';
-    const term = filter ? foldText(filter) : '';
-    const aliasCodeId = term ? COUNTRY_QUERY_ALIASES.get(term) : undefined;
-    const aliased =
-      aliasCodeId !== undefined ? byParent.find((c) => c.id === aliasCodeId) : undefined;
-    const substringMatched = filter
-      ? term
-        ? byParent.filter(
-            (c) =>
-              c.id !== aliased?.id &&
-              (foldText(c.id).includes(term) || foldText(c.name).includes(term)),
-          )
-        : []
-      : byParent;
-    const matched = aliased !== undefined ? [aliased, ...substringMatched] : substringMatched;
+    const { matched, aliased, rewriteTerm } = filterCodesByQuery(byParent, filter);
     const page = matched.slice(input.offset, input.offset + limit.applied);
 
     if (filter) ctx.enrich.echo(filter);
     if (aliased !== undefined) {
       notes.push(`"${filter}" matched as ${aliased.id} (${aliased.name}).`);
+    }
+    if (rewriteTerm !== undefined) {
+      notes.push(`"${filter}" searched as "${rewriteTerm}".`);
     }
 
     if (parentFilter !== undefined && codes.length > 0 && byParent.length === 0) {
@@ -604,6 +705,7 @@ export const oecdGetDimensionValues = tool('oecd_get_dimension_values', {
 
     return {
       flow_ref: flowRef,
+      ...(dsd.archived ? { archived: true as const } : {}),
       ...(dsd.version === undefined ? {} : { version: dsd.version }),
       dimension_id: dim.id,
       codes: page.map((c) => ({
@@ -640,6 +742,7 @@ export const oecdGetDimensionValues = tool('oecd_get_dimension_values', {
           : undefined;
     const lines = [
       `**Dimension: ${escapeMarkdownInline(result.dimension_id)}** (flow: ${escapeMarkdownInline(result.flow_ref)})`,
+      ...(result.archived ? ['Status: archived (no longer updated by OECD)'] : []),
       ...(result.version ? [`Edition: ${result.version}`] : []),
       `${result.code_count} ${result.code_count === 1 ? 'code' : 'codes'} in this page, ${
         result.available_only
