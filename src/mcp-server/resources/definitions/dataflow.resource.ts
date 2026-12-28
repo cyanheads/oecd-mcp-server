@@ -8,10 +8,13 @@ import { JsonRpcErrorCode } from '@cyanheads/mcp-ts-core/errors';
 import { upstreamRefusal } from '@/services/oecd-http/oecd-http.js';
 import { UpstreamBudget } from '@/services/oecd-http/upstream-budget.js';
 import {
+  ARCHIVED_DATAFLOW_NOTICE,
+  type DataLastUpdatedOutcome,
   formatFlowRef,
   getStructureService,
   isDataflowNotFound,
   parseFlowRef,
+  type RelatedDataflowsOutcome,
 } from '@/services/oecd-structure/oecd-structure-service.js';
 import type { OecdDataStructure } from '@/services/oecd-structure/types.js';
 
@@ -20,8 +23,8 @@ export const oecdDataflowResource = resource('oecd://dataflow/{agency_id}/{flow_
   description:
     'Dimension metadata for the latest edition of a single OECD dataflow. ' +
     '{flow_id} is the combined {dsd_id}@{df_id} string with @ percent-encoded as %40 in the URI, ' +
-    'or the bare {df_id} for the few dataflows OECD publishes without a datastructure prefix. ' +
-    'Example: oecd://dataflow/OECD.SDD.NAD/DSD_NAAG%40DF_NAAG_I',
+    'or the bare {df_id} for dataflows published without a datastructure prefix (including archived OECD dataflows under agency_id OECD). ' +
+    'Examples: oecd://dataflow/OECD.SDD.NAD/DSD_NAAG%40DF_NAAG_I, oecd://dataflow/OECD/DF_EO83_OUTLOOK83',
   mimeType: 'application/json',
   params: z.object({
     agency_id: z.string().describe('Agency identifier — e.g. OECD.SDD.NAD.'),
@@ -34,6 +37,12 @@ export const oecdDataflowResource = resource('oecd://dataflow/{agency_id}/{flow_
   }),
   output: z.object({
     flow_ref: z.string().describe('Canonical flow reference reconstructed from URI params.'),
+    archived: z
+      .boolean()
+      .optional()
+      .describe(
+        'True when this dataflow is served from OECD’s archive service (/archive/rest) and is no longer updated by OECD; omitted (never false) on active dataflows.',
+      ),
     version: z.string().optional().describe('Resolved dataflow edition.'),
     data_last_updated: z
       .string()
@@ -146,10 +155,34 @@ export const oecdDataflowResource = resource('oecd://dataflow/{agency_id}/{flow_
       .describe(
         'External resources from the dataflow EXT_RESOURCE annotations. Omitted when none are present.',
       ),
+    related_dataflows: z
+      .array(
+        z
+          .object({
+            flow_ref: z
+              .string()
+              .describe(
+                'Full flow reference of the companion dataflow, e.g. "OECD.CTP.TPS,DSD_REF_OECD@DF_REFSERIES_OECD".',
+              ),
+            name: z
+              .string()
+              .optional()
+              .describe(
+                'Human-readable name of the companion dataflow. Omitted only when the best-effort name lookup failed for an explicit-agency link.',
+              ),
+          })
+          .describe('A companion dataflow linked via OECD RELATED_DATA metadata.'),
+      )
+      .optional()
+      .describe(
+        'Companion dataflows linked by OECD RELATED_DATA annotations, in annotation order. Omitted when none exist.',
+      ),
     notice: z
       .string()
       .optional()
-      .describe('Present when the best-effort data last-updated date could not be read.'),
+      .describe(
+        'Present when the dataflow is archived (no longer updated by OECD) or a best-effort enrichment (data last-updated date or related dataflows) could not be read.',
+      ),
     source: z.literal('OECD').describe('Data source attribution — always "OECD".'),
   }),
   /**
@@ -284,21 +317,40 @@ export const oecdDataflowResource = resource('oecd://dataflow/{agency_id}/{flow_
       throw ctx.fail('dataflow_not_found', `Dataflow ${flowRef} returned no dimensions`);
     }
 
-    const lastUpdatedOutcome =
-      dsd.version === undefined
-        ? undefined
-        : await service.fetchDataLastUpdated(
-            budget.within(1500),
-            dsd.canonicalFlowRef ?? flowRef,
-            dsd.version,
-            dsd.dataRoot,
-          );
+    const needsLastUpdated = dsd.version !== undefined;
+    const needsRelated = dsd.relatedData !== undefined && dsd.relatedData.length > 0;
+    let lastUpdatedOutcome: DataLastUpdatedOutcome | undefined;
+    let relatedOutcome: RelatedDataflowsOutcome | undefined;
+    if (needsLastUpdated || needsRelated) {
+      const enrichmentBudget = budget.within(1500);
+      const lookupFlowRef = dsd.canonicalFlowRef ?? flowRef;
+      [lastUpdatedOutcome, relatedOutcome] = await Promise.all([
+        dsd.version !== undefined
+          ? service.fetchDataLastUpdated(enrichmentBudget, lookupFlowRef, dsd.version, dsd.dataRoot)
+          : undefined,
+        dsd.relatedData !== undefined && dsd.relatedData.length > 0
+          ? service.resolveRelatedDataflows(enrichmentBudget, lookupFlowRef, dsd.relatedData)
+          : undefined,
+      ]);
+    }
     const dataLastUpdated =
       lastUpdatedOutcome?.kind === 'read' ? lastUpdatedOutcome.lastUpdated : undefined;
-    const notice =
-      lastUpdatedOutcome?.kind === 'failed'
-        ? 'The data last-updated date could not be read. Read again to check it.'
+    const relatedDataflows =
+      relatedOutcome && relatedOutcome.related.length > 0
+        ? relatedOutcome.related.map((r) => ({
+            flow_ref: r.flowRef,
+            ...(r.name !== undefined ? { name: r.name } : {}),
+          }))
         : undefined;
+    const notes: string[] = [];
+    if (dsd.archived) notes.push(ARCHIVED_DATAFLOW_NOTICE);
+    if (lastUpdatedOutcome?.kind === 'failed') {
+      notes.push('The data last-updated date could not be read. Read again to check it.');
+    }
+    if (relatedOutcome?.kind === 'degraded') {
+      notes.push('Related dataflow details could not be read. Read again to load them.');
+    }
+    const notice = notes.length > 0 ? notes.join(' ') : undefined;
 
     const keyExample = dsd.dimensions.map(() => '').join('.');
     const defaultSelection = dsd.defaultSelection
@@ -321,6 +373,7 @@ export const oecdDataflowResource = resource('oecd://dataflow/{agency_id}/{flow_
 
     return {
       flow_ref: flowRef,
+      ...(dsd.archived ? { archived: true as const } : {}),
       ...(dsd.version === undefined ? {} : { version: dsd.version }),
       ...(dataLastUpdated === undefined ? {} : { data_last_updated: dataLastUpdated }),
       ...(dsd.name !== undefined ? { name: dsd.name } : {}),
@@ -344,6 +397,7 @@ export const oecdDataflowResource = resource('oecd://dataflow/{agency_id}/{flow_
         ? { concept_lookup_failed_for: dsd.conceptLookupFailedFor }
         : {}),
       ...(dsd.resources !== undefined ? { resources: dsd.resources } : {}),
+      ...(relatedDataflows !== undefined ? { related_dataflows: relatedDataflows } : {}),
       ...(notice !== undefined ? { notice } : {}),
       source: 'OECD' as const,
     };

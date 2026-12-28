@@ -5,11 +5,16 @@
 
 import { z } from '@cyanheads/mcp-ts-core';
 import { JsonRpcErrorCode } from '@cyanheads/mcp-ts-core/errors';
+import { validateDefinitions } from '@cyanheads/mcp-ts-core/linter';
 import { createFetchMock, createMockContext } from '@cyanheads/mcp-ts-core/testing';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { getServerConfig } from '@/config/server-config.js';
 import { oecdDataflowResource } from '@/mcp-server/resources/definitions/dataflow.resource.js';
-import { initStructureService } from '@/services/oecd-structure/oecd-structure-service.js';
+import { UpstreamBudget } from '@/services/oecd-http/upstream-budget.js';
+import {
+  getStructureService,
+  initStructureService,
+} from '@/services/oecd-structure/oecd-structure-service.js';
 import {
   declaredRecovery as declaredRecoveryOf,
   resourceWireError,
@@ -732,5 +737,359 @@ describe('oecdDataflowResource upstream failure wiring', () => {
       code: JsonRpcErrorCode.ValidationError,
       data: { reason: 'invalid_url' },
     });
+  });
+});
+
+// ── related_dataflows (#99) ───────────────────────────────────────────────────
+
+describe('oecdDataflowResource related_dataflows (#99)', () => {
+  const http = createFetchMock();
+
+  beforeEach(() => {
+    http.reset();
+    http.install();
+    process.env.OECD_BASE_URL = FAKE_BASE;
+    process.env.OECD_TIMEOUT_MS = '5000';
+    initStructureService();
+  });
+
+  afterEach(() => {
+    http.restore();
+  });
+
+  it('characterization: takes no key param and omits related_dataflows on flows without RELATED_DATA', async () => {
+    expect('key' in resourceParams.shape).toBe(false);
+    http.route({
+      match: `${FAKE_BASE}/dataflow/OECD.SDD.NAD/DSD_NAAG@DF_NAAG_I?references=datastructure`,
+      respond: () => Response.json(DSD_RESPONSE),
+    });
+
+    const ctx = createMockContext({ errors: oecdDataflowResource.errors });
+    const params = resourceParams.parse({
+      agency_id: 'OECD.SDD.NAD',
+      flow_id: 'DSD_NAAG%40DF_NAAG_I',
+    });
+    const result = resourceOutput.parse(await oecdDataflowResource.handler(params, ctx));
+
+    expect(result).not.toHaveProperty('related_dataflows');
+    expect(http.calls.some((c) => c.request.url.includes('/v2/structure/dataflow/'))).toBe(false);
+  });
+
+  it('resolves DF_RSOECD bare-comma related_dataflows on cold cache without fetching /dataflow, and reuses warm catalog', async () => {
+    const rsoecdRef = `${FAKE_BASE}/dataflow/OECD.CTP.TPS/DSD_REV_COMP_OECD@DF_RSOECD?references=datastructure`;
+    const rsoecdConstraint = `${FAKE_BASE}/contentconstraint/OECD.CTP.TPS/CR_A_DSD_REV_COMP_OECD%40DF_RSOECD/2.0?detail=allstubs`;
+    const rsoecdStub = `${FAKE_BASE}/v2/structure/dataflow/*/DSD_REF_OECD@DF_REFSERIES_OECD,DSD_REV_COMP_GLOBAL@DF_RSGLOBAL/latest?detail=allstubs`;
+    const rsoecdPayload = {
+      data: {
+        dataflows: [
+          {
+            agencyID: 'OECD.CTP.TPS',
+            id: 'DSD_REV_COMP_OECD@DF_RSOECD',
+            version: '2.0',
+            name: 'Revenue Statistics in OECD member countries - Comparative tax revenues',
+            annotations: [
+              {
+                type: 'RELATED_DATA',
+                title:
+                  'V2/structure/dataflow/,/DSD_REF_OECD@DF_REFSERIES_OECD,DSD_REV_COMP_GLOBAL@DF_RSGLOBAL/latest',
+              },
+            ],
+          },
+        ],
+        dataStructures: DSD_RESPONSE.data.dataStructures,
+      },
+    };
+    http.route(
+      { match: rsoecdRef, respond: () => cacheableJson(rsoecdPayload) },
+      {
+        match: rsoecdConstraint,
+        respond: () =>
+          cacheableJson({
+            data: { contentConstraints: [{ validFrom: '2026-12-10T10:00:00Z' }] },
+          }),
+      },
+      {
+        match: rsoecdStub,
+        respond: () =>
+          Response.json(
+            {
+              data: {
+                dataflows: [
+                  {
+                    agencyID: 'OECD.CTP.TPS',
+                    id: 'DSD_REV_COMP_GLOBAL@DF_RSGLOBAL',
+                    name: 'Global Revenue Statistics Database',
+                    version: '2.0',
+                  },
+                  {
+                    agencyID: 'OECD.CTP.TPS',
+                    id: 'DSD_REF_OECD@DF_REFSERIES_OECD',
+                    name: 'OECD Revenue Statistics - Reference Series',
+                    version: '2.0',
+                  },
+                ],
+              },
+            },
+            { headers: { 'cache-control': 'public,max-age=7200' } },
+          ),
+      },
+    );
+
+    const ctx = createMockContext({ errors: oecdDataflowResource.errors });
+    const params = resourceParams.parse({
+      agency_id: 'OECD.CTP.TPS',
+      flow_id: 'DSD_REV_COMP_OECD%40DF_RSOECD',
+    });
+    const cold = resourceOutput.parse(await oecdDataflowResource.handler(params, ctx));
+
+    expect(http.calls.some((c) => c.request.url === `${FAKE_BASE}/dataflow`)).toBe(false);
+    expect(cold.data_last_updated).toBe('2026-12-10T10:00:00Z');
+    // Annotation order preserved (DF_REFSERIES_OECD before DF_RSGLOBAL)
+    expect(cold.related_dataflows).toEqual([
+      {
+        flow_ref: 'OECD.CTP.TPS,DSD_REF_OECD@DF_REFSERIES_OECD',
+        name: 'OECD Revenue Statistics - Reference Series',
+      },
+      {
+        flow_ref: 'OECD.CTP.TPS,DSD_REV_COMP_GLOBAL@DF_RSGLOBAL',
+        name: 'Global Revenue Statistics Database',
+      },
+    ]);
+    expect(cold.notice).toBeUndefined();
+  });
+
+  it('degrades stub failure alongside data_last_updated failure into one combined notice and propagates caller abort', async () => {
+    const rsoecdRef = `${FAKE_BASE}/dataflow/OECD.CTP.TPS/DSD_REV_COMP_OECD@DF_RSOECD?references=datastructure`;
+    const rsoecdConstraint = `${FAKE_BASE}/contentconstraint/OECD.CTP.TPS/CR_A_DSD_REV_COMP_OECD%40DF_RSOECD/2.0?detail=allstubs`;
+    const rsoecdStub = `${FAKE_BASE}/v2/structure/dataflow/*/DSD_REF_OECD@DF_REFSERIES_OECD/latest?detail=allstubs`;
+    const rsoecdPayload = {
+      data: {
+        dataflows: [
+          {
+            agencyID: 'OECD.CTP.TPS',
+            id: 'DSD_REV_COMP_OECD@DF_RSOECD',
+            version: '2.0',
+            annotations: [
+              {
+                type: 'RELATED_DATA',
+                title: 'V2/structure/dataflow/,/DSD_REF_OECD@DF_REFSERIES_OECD/latest',
+              },
+            ],
+          },
+        ],
+        dataStructures: DSD_RESPONSE.data.dataStructures,
+      },
+    };
+    http.route(
+      { match: rsoecdRef, respond: () => Response.json(rsoecdPayload) },
+      { match: rsoecdConstraint, respond: () => new Response('Busy', { status: 503 }) },
+      { match: rsoecdStub, respond: () => new Response('Busy', { status: 503 }) },
+    );
+
+    const ctx = createMockContext({ errors: oecdDataflowResource.errors });
+    const params = resourceParams.parse({
+      agency_id: 'OECD.CTP.TPS',
+      flow_id: 'DSD_REV_COMP_OECD%40DF_RSOECD',
+    });
+    const degraded = resourceOutput.parse(await oecdDataflowResource.handler(params, ctx));
+
+    expect(degraded.data_last_updated).toBeUndefined();
+    expect(degraded.related_dataflows).toBeUndefined();
+    expect(degraded.notice).toContain('The data last-updated date could not be read.');
+    expect(degraded.notice).toContain('Related dataflow');
+
+    // Caller abort during stub lookup propagates as RequestCancelled
+    initStructureService();
+    http.reset();
+    const controller = new AbortController();
+    http.route(
+      { match: rsoecdRef, respond: () => Response.json(rsoecdPayload) },
+      { match: rsoecdConstraint, respond: () => noResultsFound() },
+      {
+        match: rsoecdStub,
+        respond: (req) => {
+          queueMicrotask(() => controller.abort());
+          return new Promise<Response>((_res, rej) => {
+            req.signal.addEventListener('abort', () => rej(req.signal.reason), { once: true });
+          });
+        },
+      },
+    );
+    const abortCtx = createMockContext({
+      errors: oecdDataflowResource.errors,
+      signal: controller.signal,
+    });
+    await expect(oecdDataflowResource.handler(params, abortCtx)).rejects.toMatchObject({
+      code: JsonRpcErrorCode.RequestCancelled,
+    });
+  });
+
+  it('uses warm catalog with 0 stub requests, carries delegated fallbackMeta RELATED_DATA, and passes definition linter', async () => {
+    const delegatedRoot = `${FAKE_BASE}/sti-public/rest`;
+    const flowPath = '/dataflow/OECD.SDD.TPS/DSD_BIMTS@DF_BIMTS_HS2017_4D?references=datastructure';
+    http.route(
+      {
+        match: `${FAKE_BASE}/dataflow`,
+        respond: () =>
+          cacheableJson({
+            data: {
+              dataflows: [
+                {
+                  agencyID: 'OECD.SDD.TPS',
+                  id: 'DSD_BIMTS@DF_BIMTS_CPA_2_1',
+                  name: 'Balanced international merchandise trade by CPA 2.1',
+                },
+                {
+                  agencyID: 'OECD.SDD.TPS',
+                  id: 'DSD_BIMTS_6D@DF_BIMTS_HS2017_6D',
+                  name: 'Balanced international merchandise trade HS 2017 6-digit',
+                },
+              ],
+            },
+          }),
+      },
+      {
+        match: `${FAKE_BASE}${flowPath}`,
+        respond: () =>
+          cacheableJson({
+            data: {
+              dataStructures: [],
+              dataflows: [
+                {
+                  agencyID: 'OECD.SDD.TPS',
+                  id: 'DSD_BIMTS@DF_BIMTS_HS2017_4D',
+                  version: '1.0',
+                  isExternalReference: true,
+                  annotations: [
+                    {
+                      type: 'RELATED_DATA',
+                      title:
+                        'V2/structure/dataflow/OECD.SDD.TPS/DSD_BIMTS@DF_BIMTS_CPA_2_1,DSD_BIMTS_6D@DF_BIMTS_HS2017_6D/latest',
+                    },
+                  ],
+                  links: [
+                    {
+                      rel: 'external',
+                      href: `${delegatedRoot}/dataflow/OECD.SDD.TPS/DSD_BIMTS@DF_BIMTS_HS2017_4D/1.0`,
+                    },
+                  ],
+                },
+              ],
+            },
+          }),
+      },
+      {
+        match: `${FAKE_BASE}/datastructure/OECD.SDD.TPS/DSD_BIMTS`,
+        respond: () => noResultsFound(),
+      },
+      {
+        match: `${delegatedRoot}${flowPath}`,
+        respond: () =>
+          cacheableJson({
+            data: {
+              dataflows: [
+                {
+                  agencyID: 'OECD.SDD.TPS',
+                  id: 'DSD_BIMTS@DF_BIMTS_HS2017_4D',
+                  version: '1.0',
+                  name: 'BIMTS HS 2017 4-digit',
+                },
+              ],
+              dataStructures: DSD_RESPONSE.data.dataStructures,
+            },
+          }),
+      },
+      {
+        match: `${delegatedRoot}/contentconstraint/OECD.SDD.TPS/CR_A_DSD_BIMTS%40DF_BIMTS_HS2017_4D/1.0?detail=allstubs`,
+        respond: () => noResultsFound(),
+      },
+    );
+
+    await getStructureService().fetchDataflows(new UpstreamBudget());
+    const ctx = createMockContext({ errors: oecdDataflowResource.errors });
+    const params = resourceParams.parse({
+      agency_id: 'OECD.SDD.TPS',
+      flow_id: 'DSD_BIMTS%40DF_BIMTS_HS2017_4D',
+    });
+    const result = resourceOutput.parse(await oecdDataflowResource.handler(params, ctx));
+
+    expect(http.calls.some((c) => c.request.url.includes('/v2/structure/dataflow/'))).toBe(false);
+    expect(result.related_dataflows).toEqual([
+      {
+        flow_ref: 'OECD.SDD.TPS,DSD_BIMTS@DF_BIMTS_CPA_2_1',
+        name: 'Balanced international merchandise trade by CPA 2.1',
+      },
+      {
+        flow_ref: 'OECD.SDD.TPS,DSD_BIMTS_6D@DF_BIMTS_HS2017_6D',
+        name: 'Balanced international merchandise trade HS 2017 6-digit',
+      },
+    ]);
+
+    const report = validateDefinitions({ resources: [oecdDataflowResource] });
+    expect(report.errors).toEqual([]);
+    expect(report.warnings).toEqual([]);
+  });
+
+  it('#95: resolves archived oecd://dataflow/OECD/{flow_id} (case-insensitive) via /archive/rest with archived: true and non-updated notice', async () => {
+    const archiveRoot = `${FAKE_BASE}/archive/rest`;
+    http.route(
+      {
+        match: `${archiveRoot}/dataflow/OECD/DF_EO83_OUTLOOK83?references=datastructure`,
+        respond: () =>
+          cacheableJson({
+            data: {
+              dataflows: [
+                {
+                  agencyID: 'OECD',
+                  id: 'DF_EO83_OUTLOOK83',
+                  version: '1.0',
+                  name: 'Economic Outlook No 83 - June 2008 - Public version',
+                },
+              ],
+              dataStructures: [
+                {
+                  id: 'DSD_EO83_OUTLOOK83',
+                  dataStructureComponents: {
+                    dimensionList: {
+                      dimensions: [
+                        { id: 'LOCATION', position: 0 },
+                        { id: 'VARIABLE', position: 1 },
+                        { id: 'FREQUENCY', position: 2 },
+                      ],
+                      timeDimensions: [{ id: 'TIME_PERIOD', position: 3 }],
+                    },
+                  },
+                },
+              ],
+            },
+          }),
+      },
+      {
+        match: `${archiveRoot}/contentconstraint/OECD/CR_A_DF_EO83_OUTLOOK83/1.0?detail=allstubs`,
+        respond: () =>
+          cacheableJson({
+            data: { contentConstraints: [{ validFrom: '2024-04-26T16:13:25Z' }] },
+          }),
+      },
+    );
+
+    const wire = await resourceWireRead(
+      oecdDataflowResource,
+      'oecd://dataflow/oecd/DF_EO83_OUTLOOK83',
+    );
+    const parsed = resourceOutput.parse(wire);
+    expect(parsed).toMatchObject({
+      flow_ref: 'oecd,DF_EO83_OUTLOOK83',
+      archived: true,
+      version: '1.0',
+      data_last_updated: '2024-04-26T16:13:25Z',
+      name: 'Economic Outlook No 83 - June 2008 - Public version',
+      notice: 'This is an archived OECD dataflow that OECD no longer updates.',
+      source: 'OECD',
+    });
+    expect(http.calls.map((c) => c.request.url)).toEqual([
+      `${archiveRoot}/dataflow/OECD/DF_EO83_OUTLOOK83?references=datastructure`,
+      `${archiveRoot}/contentconstraint/OECD/CR_A_DF_EO83_OUTLOOK83/1.0?detail=allstubs`,
+    ]);
   });
 });

@@ -5,6 +5,7 @@
 
 import { z } from '@cyanheads/mcp-ts-core';
 import { JsonRpcErrorCode } from '@cyanheads/mcp-ts-core/errors';
+import { validateDefinitions } from '@cyanheads/mcp-ts-core/linter';
 import {
   createFetchMock,
   createMockContext,
@@ -14,7 +15,11 @@ import MarkdownIt from 'markdown-it';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { getServerConfig } from '@/config/server-config.js';
 import { oecdGetDatasetInfo } from '@/mcp-server/tools/definitions/get-dataset-info.tool.js';
-import { initStructureService } from '@/services/oecd-structure/oecd-structure-service.js';
+import { UpstreamBudget } from '@/services/oecd-http/upstream-budget.js';
+import {
+  getStructureService,
+  initStructureService,
+} from '@/services/oecd-structure/oecd-structure-service.js';
 import { declaredRecovery, toolWireError, toolWireFailure } from '../helpers/error-contract.js';
 import { cacheableJson, noResultsFound } from '../helpers/oecd-response.js';
 import {
@@ -917,11 +922,15 @@ describe('oecdGetDatasetInfo dimension names', () => {
     expect(ok.structuredContent).not.toHaveProperty('notice');
     const okText = (ok.content[0] as { text: string }).text;
     expect(okText).toContain('Edition: 1.1 (data last updated: 2026-12-24T02:05:44Z)');
+    expect(okText).toContain('key=`EXP_HEALTH._T`');
+    expect(okText).not.toContain('\\_T');
     // Verify CommonMark round-trip of underscores inside default_selection.
     const md = new MarkdownIt({ html: true });
     const inline = md.parse(okText, {}).flatMap((t) => t.children ?? []);
     expect(inline.some((t) => t.type === 'em_open')).toBe(false);
-    const plain = inline.map((t) => (t.type === 'text' ? t.content : '')).join('');
+    const plain = inline
+      .map((t) => (t.type === 'text' || t.type === 'code_inline' ? t.content : ''))
+      .join('');
     expect(plain).toContain('key=EXP_HEALTH._T');
     expect(plain).toContain('start_period=2015');
     expect(plain).toContain('last_n_periods=5');
@@ -1025,8 +1034,9 @@ describe('oecdGetDatasetInfo dimension names', () => {
     });
     const text = (blocks[0] as { text: string }).text;
     expect(text).toContain('Edition: 1.1 (data last updated: 2026-12-24T02:05:44Z)');
+    expect(text).toContain('**Key example (all wildcards):** `.`');
     expect(text).toContain(
-      '**Default selection:** key=A, start_period=2015, end_period=2024, last_n_observations=3, last_n_periods=5',
+      '**Default selection:** key=`A`, start_period=2015, end_period=2024, last_n_observations=3, last_n_periods=5',
     );
     expect(declaredRecovery(oecdGetDatasetInfo, 'invalid_flow_ref')).toBe(
       'Obtain valid flow_ref values from oecd_search_datasets — search by the dataflow ID if you only lack the agency — and pass one unchanged, e.g. "OECD.SDD.NAD,DSD_NAAG@DF_NAAG_I".',
@@ -1271,5 +1281,1296 @@ describe('oecdGetDatasetInfo upstream failure wiring', () => {
       code: JsonRpcErrorCode.ValidationError,
       data: { reason: 'invalid_url' },
     });
+  });
+});
+
+// ── Optional key availability (#96) and related_dataflows (#99) ───────────────
+
+describe('oecdGetDatasetInfo key availability (#96) and related_dataflows (#99)', () => {
+  const http = createFetchMock();
+  const SHA_FLOW_REF = 'OECD.ELS.HD,DSD_SHA@DF_SHA';
+  const SHA_KEY = 'USA..EXP_HEALTH.PT_B1GQ._T.._T.._T...';
+  const SHA_ZERO_KEY = 'ZZZ..EXP_HEALTH.PT_B1GQ._T.._T.._T...';
+  const RSOECD_FLOW_REF = 'OECD.CTP.TPS,DSD_REV_COMP_OECD@DF_RSOECD';
+  const ETR_XBRD_FLOW_REF = 'OECD.CTP.TPS,DSD_ETR@DF_ETR_XBRD';
+
+  const SHA_DIMS = [
+    { id: 'REF_AREA', cl: 'OECD:CL_AREA(1.1)', name: 'Reference area' },
+    { id: 'FREQ', cl: 'SDMX:CL_FREQ(2.1)', name: 'Frequency' },
+    { id: 'MEASURE', cl: 'OECD.ELS.HD:CL_MEASURE_SHA(1.1)', name: 'Measure' },
+    { id: 'UNIT_MEASURE', cl: 'OECD:CL_UNIT_MEASURE(1.7)', name: 'Unit of measure' },
+    {
+      id: 'FINANCING_SCHEME',
+      cl: 'OECD.ELS.HD:CL_FINANCING_SCHEME(1.0)',
+      name: 'Financing scheme',
+    },
+    {
+      id: 'FINANCING_SCHEME_REV',
+      cl: 'OECD.ELS.HD:CL_FINANCING_SCHEME_REV(1.0)',
+      name: 'Financing scheme revenues',
+    },
+    { id: 'FUNCTION', cl: 'OECD.ELS.HD:CL_HEALTH_FUNCTION(1.1)', name: 'Health care function' },
+    { id: 'MODE_PROVISION', cl: 'OECD.ELS.HD:CL_MODE_PROVISION(1.0)', name: 'Mode of provision' },
+    {
+      id: 'PROVIDER',
+      cl: 'OECD.ELS.HD:CL_HEALTH_CARE_PROVIDER(1.0)',
+      name: 'Health care provider',
+    },
+    {
+      id: 'FACTOR_PROVISION',
+      cl: 'OECD.ELS.HD:CL_FACTOR_PROVISION(1.1)',
+      name: 'Factor of provision',
+    },
+    { id: 'ASSET_TYPE', cl: 'OECD.ELS.HD:CL_ASSET_TYPE(1.0)', name: 'Asset type' },
+    { id: 'PRICE_BASE', cl: 'OECD:CL_PRICES(1.0)', name: 'Price base' },
+  ];
+
+  const SHA_DSD_RESPONSE = {
+    data: {
+      dataflows: [
+        {
+          agencyID: 'OECD.ELS.HD',
+          id: 'DSD_SHA@DF_SHA',
+          version: '1.1',
+          name: 'Health expenditure and financing',
+          structure:
+            'urn:sdmx:org.sdmx.infomodel.datastructure.DataStructure=OECD.ELS.HD:DSD_SHA(1.1)',
+        },
+      ],
+      dataStructures: [
+        {
+          id: 'DSD_SHA',
+          agencyID: 'OECD.ELS.HD',
+          version: '1.1',
+          dataStructureComponents: {
+            dimensionList: {
+              dimensions: SHA_DIMS.map((d, position) => ({
+                id: d.id,
+                position,
+                name: d.name,
+                localRepresentation: {
+                  enumeration: `urn:sdmx:org.sdmx.infomodel.codelist.Codelist=${d.cl}`,
+                },
+              })),
+              timeDimensions: [{ id: 'TIME_PERIOD', position: 12, name: 'Time period' }],
+            },
+          },
+        },
+      ],
+    },
+  };
+
+  /** Compact real-shape capture of `DF_SHA` v1.1 `USA..EXP_HEALTH.PT_B1GQ._T.._T.._T...`. */
+  const SHA_AREAS_60 = Array.from({ length: 60 }, (_, i) => `C${String(i + 1).padStart(2, '0')}`);
+  const SHA_PROVIDERS_22 = Array.from({ length: 22 }, (_, i) => (i === 0 ? '_T' : `HP${i}`));
+  const SHA_FUNCTIONS_16 = [
+    '_T',
+    'HC11',
+    'HC12',
+    'HC13',
+    'HC14',
+    'HC2',
+    'HC3',
+    'HC4',
+    'HC5',
+    'HC6',
+    'HC7',
+    'HC9',
+    'HCR1',
+    'HCR2',
+    'HCR3',
+    'HCR4',
+  ];
+
+  const SHA_AVAIL_USA_V11 = {
+    data: {
+      contentConstraints: [
+        {
+          id: 'CC',
+          type: 'Actual',
+          annotations: [{ id: 'obs_count', title: '56', type: 'sdmx_metrics' }],
+          constraintAttachment: {
+            dataflows: [
+              'urn:sdmx:org.sdmx.infomodel.datastructure.Dataflow=OECD.ELS.HD:DSD_SHA@DF_SHA(1.1)',
+            ],
+          },
+          cubeRegions: [
+            {
+              isIncluded: true,
+              keyValues: [
+                { id: 'REF_AREA', values: SHA_AREAS_60 },
+                { id: 'FREQ', values: ['A'] },
+                { id: 'MEASURE', values: ['EXP_HEALTH'] },
+                { id: 'UNIT_MEASURE', values: ['PT_B1GQ', 'USD_PPP_PS'] },
+                { id: 'FINANCING_SCHEME', values: ['_T', 'HF1', 'HF2'] },
+                { id: 'FINANCING_SCHEME_REV', values: ['_Z'] },
+                { id: 'FUNCTION', values: SHA_FUNCTIONS_16 },
+                { id: 'MODE_PROVISION', values: ['_T'] },
+                { id: 'PROVIDER', values: SHA_PROVIDERS_22 },
+                { id: 'FACTOR_PROVISION', values: ['_Z'] },
+                { id: 'ASSET_TYPE', values: ['_Z'] },
+                { id: 'PRICE_BASE', values: ['_Z'] },
+                {
+                  id: 'TIME_PERIOD',
+                  timeRange: {
+                    startPeriod: { period: '1970-01-01T00:00:00', isInclusive: true },
+                    endPeriod: { period: '2025-12-31T23:59:59', isInclusive: true },
+                  },
+                },
+              ],
+            },
+          ],
+        },
+      ],
+      codelists: [
+        {
+          agencyID: 'OECD',
+          id: 'CL_AREA',
+          version: '1.1',
+          codes: [
+            ...SHA_AREAS_60.map((id) => ({ id, name: `Country ${id}` })),
+            // Parent-only hierarchy code with no data — must be filtered out
+            { id: 'WXOECD', name: 'Non-OECD economies' },
+          ],
+        },
+        { agencyID: 'SDMX', id: 'CL_FREQ', version: '2.1', codes: [{ id: 'A', name: 'Annual' }] },
+        {
+          agencyID: 'OECD.ELS.HD',
+          id: 'CL_MEASURE_SHA',
+          version: '1.1',
+          codes: [{ id: 'EXP_HEALTH', name: 'Expenditure' }],
+        },
+        {
+          agencyID: 'OECD',
+          id: 'CL_UNIT_MEASURE',
+          version: '1.7',
+          codes: [
+            { id: 'USD_PPP_PS', name: 'US dollars per person, PPP' },
+            { id: 'PT_B1GQ', name: 'Percentage of GDP' },
+          ],
+        },
+        {
+          agencyID: 'OECD.ELS.HD',
+          id: 'CL_FINANCING_SCHEME',
+          version: '1.0',
+          codes: [
+            { id: '_T', name: 'Total' },
+            { id: 'HF1', name: 'Government/compulsory schemes' },
+            { id: 'HF2', name: 'Voluntary health care payment schemes' },
+          ],
+        },
+        {
+          agencyID: 'OECD.ELS.HD',
+          id: 'CL_FINANCING_SCHEME_REV',
+          version: '1.0',
+          codes: [{ id: '_Z', name: 'Not applicable' }],
+        },
+        {
+          agencyID: 'OECD.ELS.HD',
+          id: 'CL_HEALTH_FUNCTION',
+          version: '1.1',
+          codes: [
+            { id: '_T', name: 'Total' },
+            // Parent-only codes without data in cubeRegions — must be filtered out
+            { id: 'HC1', name: 'Curative care' },
+            { id: 'HCNOTPUB', name: 'Functions (supplementary)' },
+            { id: 'M', name: 'Memorandum items' },
+            ...SHA_FUNCTIONS_16.filter((c) => c !== '_T').map((id) => ({
+              id,
+              name: `Function ${id}`,
+            })),
+          ],
+        },
+        {
+          agencyID: 'OECD.ELS.HD',
+          id: 'CL_MODE_PROVISION',
+          version: '1.0',
+          codes: [{ id: '_T', name: 'Total' }],
+        },
+        {
+          agencyID: 'OECD.ELS.HD',
+          id: 'CL_HEALTH_CARE_PROVIDER',
+          version: '1.0',
+          codes: SHA_PROVIDERS_22.map((id) => ({
+            id,
+            name: id === '_T' ? 'Total' : `Provider ${id}`,
+          })),
+        },
+        {
+          agencyID: 'OECD.ELS.HD',
+          id: 'CL_FACTOR_PROVISION',
+          version: '1.1',
+          codes: [{ id: '_Z', name: 'Not applicable' }],
+        },
+        {
+          agencyID: 'OECD.ELS.HD',
+          id: 'CL_ASSET_TYPE',
+          version: '1.0',
+          codes: [{ id: '_Z', name: 'Not applicable' }],
+        },
+        {
+          agencyID: 'OECD',
+          id: 'CL_PRICES',
+          version: '1.0',
+          codes: [{ id: '_Z', name: 'Not applicable' }],
+        },
+      ],
+    },
+  };
+
+  /** Zero-observation capture shape: 11 of 12 codelists omit `codes`, inverted time range. */
+  const SHA_AVAIL_ZERO = {
+    data: {
+      contentConstraints: [
+        {
+          id: 'CC',
+          type: 'Actual',
+          annotations: [{ id: 'obs_count', title: '0', type: 'sdmx_metrics' }],
+          constraintAttachment: {
+            dataflows: [
+              'urn:sdmx:org.sdmx.infomodel.datastructure.Dataflow=OECD.ELS.HD:DSD_SHA@DF_SHA(1.1)',
+            ],
+          },
+          cubeRegions: [
+            {
+              isIncluded: true,
+              keyValues: [
+                { id: 'REF_AREA', values: SHA_AREAS_60 },
+                {
+                  id: 'TIME_PERIOD',
+                  timeRange: {
+                    startPeriod: { period: '9999-01-01T00:00:00', isInclusive: true },
+                    endPeriod: { period: '0001-12-31T23:59:59', isInclusive: true },
+                  },
+                },
+              ],
+            },
+          ],
+        },
+      ],
+      codelists: [
+        {
+          agencyID: 'OECD',
+          id: 'CL_AREA',
+          version: '1.1',
+          codes: [
+            ...SHA_AREAS_60.map((id) => ({ id, name: `Country ${id}` })),
+            { id: 'WXOECD', name: 'Non-OECD economies' },
+          ],
+        },
+        { agencyID: 'SDMX', id: 'CL_FREQ', version: '2.1' },
+        { agencyID: 'OECD.ELS.HD', id: 'CL_MEASURE_SHA', version: '1.1' },
+        { agencyID: 'OECD', id: 'CL_UNIT_MEASURE', version: '1.7' },
+        { agencyID: 'OECD.ELS.HD', id: 'CL_FINANCING_SCHEME', version: '1.0' },
+        { agencyID: 'OECD.ELS.HD', id: 'CL_FINANCING_SCHEME_REV', version: '1.0' },
+        { agencyID: 'OECD.ELS.HD', id: 'CL_HEALTH_FUNCTION', version: '1.1' },
+        { agencyID: 'OECD.ELS.HD', id: 'CL_MODE_PROVISION', version: '1.0' },
+        { agencyID: 'OECD.ELS.HD', id: 'CL_HEALTH_CARE_PROVIDER', version: '1.0' },
+        { agencyID: 'OECD.ELS.HD', id: 'CL_FACTOR_PROVISION', version: '1.1' },
+        { agencyID: 'OECD.ELS.HD', id: 'CL_ASSET_TYPE', version: '1.0' },
+        { agencyID: 'OECD', id: 'CL_PRICES', version: '1.0' },
+      ],
+    },
+  };
+
+  beforeEach(() => {
+    http.reset();
+    http.install();
+    process.env.OECD_BASE_URL = FAKE_BASE;
+    process.env.OECD_TIMEOUT_MS = '5000';
+    initStructureService();
+  });
+
+  afterEach(() => {
+    vi.useRealTimers();
+    http.restore();
+  });
+
+  function routeShaBase(): void {
+    http.route(
+      {
+        match: `${FAKE_BASE}/dataflow/OECD.ELS.HD/DSD_SHA@DF_SHA/1.1?references=datastructure`,
+        respond: () => cacheableJson(SHA_DSD_RESPONSE),
+      },
+      {
+        match: `${FAKE_BASE}/dataflow/OECD.ELS.HD/DSD_SHA@DF_SHA?references=datastructure`,
+        respond: () => cacheableJson(SHA_DSD_RESPONSE),
+      },
+      {
+        match: `${FAKE_BASE}/dataflow/OECD.ELS.HD/DSD_SHA@DF_SHA/all`,
+        respond: () => cacheableJson({ data: { dataflows: SHA_DSD_RESPONSE.data.dataflows } }),
+      },
+      {
+        match: `${FAKE_BASE}/contentconstraint/OECD.ELS.HD/CR_A_DSD_SHA%40DF_SHA/1.1?detail=allstubs`,
+        respond: () =>
+          cacheableJson({
+            data: { contentConstraints: [{ validFrom: '2026-12-20T00:00:00Z' }] },
+          }),
+      },
+    );
+  }
+
+  it('characterization: without key on a flow without RELATED_DATA, sends no availability or v2 stub requests and omits new fields', async () => {
+    routeShaBase();
+
+    const result = await runToolContract(oecdGetDatasetInfo, { flow_ref: SHA_FLOW_REF });
+
+    expect(result.isError).toBeFalsy();
+    const urls = http.calls.map((c) => c.request.url);
+    expect(urls.some((u) => u.includes('/availableconstraint/'))).toBe(false);
+    expect(urls.some((u) => u.includes('/v2/structure/dataflow/'))).toBe(false);
+    expect(result.structuredContent).not.toHaveProperty('time_range');
+    expect(result.structuredContent).not.toHaveProperty('observation_count');
+    expect(result.structuredContent).not.toHaveProperty('related_dataflows');
+    const dims = (result.structuredContent as { dimensions: Array<Record<string, unknown>> })
+      .dimensions;
+    expect(dims).toHaveLength(12);
+    expect(dims.every((d) => !('available_count' in d) && !('available_codes' in d))).toBe(true);
+    const text = (result.content[0] as { text: string }).text;
+    expect(text).toContain('| Pos | Dimension ID | Name | Codelist |');
+    expect(text).not.toContain('Available');
+    expect(text).not.toContain('Related dataflows');
+  });
+
+  it('treats blank and whitespace-only key as omitted with zero availability requests', async () => {
+    routeShaBase();
+
+    for (const blankKey of ['', '   \t  ']) {
+      const result = await runToolContract(oecdGetDatasetInfo, {
+        flow_ref: SHA_FLOW_REF,
+        key: blankKey,
+      });
+      expect(result.isError).toBeFalsy();
+      expect(result.structuredContent).not.toHaveProperty('time_range');
+      expect(result.structuredContent).not.toHaveProperty('observation_count');
+      const dims = (result.structuredContent as { dimensions: Array<Record<string, unknown>> })
+        .dimensions;
+      expect(dims.every((d) => !('available_count' in d) && !('available_codes' in d))).toBe(true);
+    }
+    expect(http.calls.some((c) => c.request.url.includes('/availableconstraint/'))).toBe(false);
+  });
+
+  it('returns per-dimension available_count, inlined available_codes <= 20, filtered parent-only codes, overflow notice, and caches repeats', async () => {
+    routeShaBase();
+    const availUrl = `${FAKE_BASE}/availableconstraint/OECD.ELS.HD,DSD_SHA%40DF_SHA,1.1/${SHA_KEY}/all/all?mode=available&references=codelist`;
+    http.route({
+      match: availUrl,
+      respond: () =>
+        Response.json(SHA_AVAIL_USA_V11, {
+          headers: { 'cache-control': 'public,max-age=7200' },
+        }),
+    });
+
+    const first = await runToolContract(oecdGetDatasetInfo, {
+      flow_ref: SHA_FLOW_REF,
+      version: '1.1',
+      key: SHA_KEY,
+    });
+    expect(first.isError).toBeFalsy();
+    expect(http.calls.filter((c) => c.request.url === availUrl)).toHaveLength(1);
+
+    const sc = first.structuredContent as {
+      dimensions: Array<{
+        available_codes?: Array<{ id: string; name: string }>;
+        available_count?: number;
+        id: string;
+      }>;
+      notice?: string;
+      observation_count?: number;
+      time_range?: { end: string; start: string };
+    };
+    expect(sc.observation_count).toBe(56);
+    expect(sc.time_range).toEqual({ start: '1970-01-01', end: '2025-12-31' });
+    expect(sc.dimensions).toHaveLength(12);
+    expect(sc.dimensions.every((d) => typeof d.available_count === 'number')).toBe(true);
+
+    const byId = new Map(sc.dimensions.map((d) => [d.id, d]));
+    // REF_AREA (60) and PROVIDER (22) exceed 20 -> omit available_codes
+    expect(byId.get('REF_AREA')).toMatchObject({ available_count: 60 });
+    expect(byId.get('REF_AREA')?.available_codes).toBeUndefined();
+    expect(byId.get('PROVIDER')).toMatchObject({ available_count: 22 });
+    expect(byId.get('PROVIDER')?.available_codes).toBeUndefined();
+
+    // FUNCTION (16 <= 20) preserves codelist order and strips parent-only HCNOTPUB, M, HC1
+    const fn = byId.get('FUNCTION');
+    expect(fn?.available_count).toBe(16);
+    expect(fn?.available_codes?.map((c) => c.id)).toEqual(SHA_FUNCTIONS_16);
+    expect(fn?.available_codes?.some((c) => ['HCNOTPUB', 'M', 'HC1'].includes(c.id))).toBe(false);
+
+    // UNIT_MEASURE preserves codelist order (USD_PPP_PS before PT_B1GQ even though cubeRegions had PT_B1GQ first)
+    expect(byId.get('UNIT_MEASURE')?.available_codes).toEqual([
+      { id: 'USD_PPP_PS', name: 'US dollars per person, PPP' },
+      { id: 'PT_B1GQ', name: 'Percentage of GDP' },
+    ]);
+
+    // Overflow notice names REF_AREA, PROVIDER, oecd_get_dimension_values, key, and version
+    expect(sc.notice).toContain('REF_AREA');
+    expect(sc.notice).toContain('PROVIDER');
+    expect(sc.notice).toContain('oecd_get_dimension_values');
+    expect(sc.notice).toContain(SHA_KEY);
+    expect(sc.notice).toContain('1.1');
+
+    // content[] renders summary, Available column, code-spanned codes, and escaped notice with no \_T
+    const text = first.content.map((b) => (b as { text?: string }).text ?? '').join('\n');
+    expect(text).toContain('Time range: 1970-01-01 to 2025-12-31');
+    expect(text).toContain('Observations: 56');
+    expect(text).toContain('| Pos | Dimension ID | Name | Codelist | Available |');
+    expect(text).toContain('`_T` (Total)');
+    expect(text).not.toContain('\\_T');
+    expect(text).toContain(`\`${SHA_KEY}\``);
+    const md = new MarkdownIt({ html: true });
+    const inline = md.parse(text, {}).flatMap((t) => t.children ?? []);
+    expect(inline.some((t) => t.type === 'em_open')).toBe(false);
+
+    // Repeat call with same key hits ResponseCache (0 extra requests)
+    const callsAfterFirst = http.calls.length;
+    const second = await runToolContract(oecdGetDatasetInfo, {
+      flow_ref: SHA_FLOW_REF,
+      version: '1.1',
+      key: SHA_KEY,
+    });
+    expect(http.calls).toHaveLength(callsAfterFirst);
+    expect(second.structuredContent).toEqual(first.structuredContent);
+  });
+
+  it('handles zero-observation keys (codes: undefined, inverted range, absent dimensions, diagnoseKey notice)', async () => {
+    routeShaBase();
+    const availUrl = `${FAKE_BASE}/availableconstraint/OECD.ELS.HD,DSD_SHA%40DF_SHA,1.1/${SHA_ZERO_KEY}/all/all?mode=available&references=codelist`;
+    http.route({ match: availUrl, respond: () => cacheableJson(SHA_AVAIL_ZERO) });
+
+    const result = await runToolContract(oecdGetDatasetInfo, {
+      flow_ref: SHA_FLOW_REF,
+      version: '1.1',
+      key: SHA_ZERO_KEY,
+    });
+    expect(result.isError).toBeFalsy();
+    const sc = result.structuredContent as {
+      dimensions: Array<{
+        available_codes?: Array<{ id: string; name: string }>;
+        available_count?: number;
+        id: string;
+      }>;
+      notice?: string;
+      observation_count?: number;
+      time_range?: unknown;
+    };
+    expect(sc.observation_count).toBe(0);
+    expect(sc.time_range).toBeUndefined();
+    const byId = new Map(sc.dimensions.map((d) => [d.id, d]));
+    expect(byId.get('REF_AREA')).toMatchObject({ available_count: 60 });
+    expect(byId.get('REF_AREA')?.available_codes).toBeUndefined();
+    expect(byId.get('FREQ')).toMatchObject({ available_count: 0, available_codes: [] });
+    expect(byId.get('FUNCTION')).toMatchObject({ available_count: 0, available_codes: [] });
+    expect(sc.notice).toContain('REF_AREA "ZZZ" has no data given the other segments');
+    expect(sc.notice).toContain('oecd_get_dimension_values');
+    const text = result.content.map((b) => (b as { text?: string }).text ?? '').join('\n');
+    expect(text).toContain('Observations: 0');
+    expect(text).toContain('**FREQ** (0): none');
+  });
+
+  it('resolves shared codelists by codelist_ref and falls back to { id, name: id } for uncoded dimensions and unlisted codes', async () => {
+    const flowRef = 'OECD.STI.PIE,DSD_TIVA_MAINLV@DF_MAINLV';
+    http.route(
+      {
+        match: `${FAKE_BASE}/dataflow/OECD.STI.PIE/DSD_TIVA_MAINLV@DF_MAINLV?references=datastructure`,
+        respond: () =>
+          Response.json({
+            data: {
+              dataflows: [
+                { agencyID: 'OECD.STI.PIE', id: 'DSD_TIVA_MAINLV@DF_MAINLV', version: '1.3' },
+              ],
+              dataStructures: [
+                {
+                  id: 'DSD_TIVA_MAINLV',
+                  dataStructureComponents: {
+                    dimensionList: {
+                      dimensions: [
+                        {
+                          id: 'REF_AREA',
+                          position: 0,
+                          name: 'Reference area',
+                          localRepresentation: {
+                            enumeration:
+                              'urn:sdmx:org.sdmx.infomodel.codelist.Codelist=OECD:CL_AREA(1.13)',
+                          },
+                        },
+                        {
+                          id: 'COUNTERPART_AREA',
+                          position: 1,
+                          name: 'Counterpart area',
+                          localRepresentation: {
+                            enumeration:
+                              'urn:sdmx:org.sdmx.infomodel.codelist.Codelist=OECD:CL_AREA(1.13)',
+                          },
+                        },
+                        {
+                          id: 'FREE_DIM',
+                          position: 2,
+                          name: 'Uncoded dimension',
+                          localRepresentation: {},
+                        },
+                      ],
+                    },
+                  },
+                },
+              ],
+            },
+          }),
+      },
+      {
+        match: `${FAKE_BASE}/dataflow/OECD.STI.PIE/DSD_TIVA_MAINLV@DF_MAINLV/all`,
+        respond: () => Response.json({ data: { dataflows: [] } }),
+      },
+      {
+        match: `${FAKE_BASE}/contentconstraint/OECD.STI.PIE/CR_A_DSD_TIVA_MAINLV%40DF_MAINLV/1.3?detail=allstubs`,
+        respond: () => noResultsFound(),
+      },
+      {
+        match: `${FAKE_BASE}/availableconstraint/OECD.STI.PIE,DSD_TIVA_MAINLV%40DF_MAINLV/all/all/all?mode=available&references=codelist`,
+        respond: () =>
+          Response.json({
+            data: {
+              contentConstraints: [
+                {
+                  annotations: [{ id: 'obs_count', title: '12', type: 'sdmx_metrics' }],
+                  constraintAttachment: {
+                    dataflows: [
+                      'urn:sdmx:org.sdmx.infomodel.datastructure.Dataflow=OECD.STI.PIE:DSD_TIVA_MAINLV@DF_MAINLV(1.3)',
+                    ],
+                  },
+                  cubeRegions: [
+                    {
+                      isIncluded: true,
+                      keyValues: [
+                        { id: 'REF_AREA', values: ['USA', 'EXTRA_CODE'] },
+                        { id: 'COUNTERPART_AREA', values: ['AUS', 'WLD'] },
+                        { id: 'FREE_DIM', values: ['CUSTOM_1'] },
+                      ],
+                    },
+                  ],
+                },
+              ],
+              codelists: [
+                {
+                  agencyID: 'OECD',
+                  id: 'CL_AREA',
+                  version: '1.13',
+                  codes: [
+                    { id: 'AUS', name: 'Australia' },
+                    { id: 'USA', name: 'United States' },
+                    { id: 'WLD', name: 'World' },
+                  ],
+                },
+              ],
+            },
+          }),
+      },
+    );
+
+    const result = await runToolContract(oecdGetDatasetInfo, { flow_ref: flowRef, key: 'all' });
+    expect(result.isError).toBeFalsy();
+    const dims = (
+      result.structuredContent as {
+        dimensions: Array<{
+          available_codes?: Array<{ id: string; name: string }>;
+          available_count?: number;
+          id: string;
+        }>;
+      }
+    ).dimensions;
+    expect(dims).toEqual([
+      expect.objectContaining({
+        id: 'REF_AREA',
+        available_count: 2,
+        available_codes: [
+          { id: 'USA', name: 'United States' },
+          { id: 'EXTRA_CODE', name: 'EXTRA_CODE' },
+        ],
+      }),
+      expect.objectContaining({
+        id: 'COUNTERPART_AREA',
+        available_count: 2,
+        available_codes: [
+          { id: 'AUS', name: 'Australia' },
+          { id: 'WLD', name: 'World' },
+        ],
+      }),
+      expect.objectContaining({
+        id: 'FREE_DIM',
+        available_count: 1,
+        available_codes: [{ id: 'CUSTOM_1', name: 'CUSTOM_1' }],
+      }),
+    ]);
+  });
+
+  it('rejects invalid_key before fetching structure (bad chars) or before availability (wrong segment count), and trims extra trailing empty segments', async () => {
+    routeShaBase();
+    const badCharError = await toolWireFailure(oecdGetDatasetInfo, {
+      flow_ref: SHA_FLOW_REF,
+      key: 'USA;DROP',
+    });
+    expect(http.calls).toHaveLength(0);
+    expect(badCharError.error).toMatchObject({
+      code: JsonRpcErrorCode.ValidationError,
+      data: {
+        reason: 'invalid_key',
+        recovery: { hint: declaredRecovery(oecdGetDatasetInfo, 'invalid_key') },
+      },
+    });
+    expect(declaredRecovery(oecdGetDatasetInfo, 'invalid_key')).toMatch(
+      /^Use oecd_get_dataset_info to check dimension order and count, then rebuild the\b/,
+    );
+
+    const shortError = await toolWireError(oecdGetDatasetInfo, {
+      flow_ref: SHA_FLOW_REF,
+      key: 'USA.A',
+    });
+    expect(shortError).toMatchObject({
+      code: JsonRpcErrorCode.ValidationError,
+      data: { reason: 'invalid_key' },
+    });
+    expect(http.calls.some((c) => c.request.url.includes('/availableconstraint/'))).toBe(false);
+
+    const longError = await toolWireError(oecdGetDatasetInfo, {
+      flow_ref: SHA_FLOW_REF,
+      key: `${SHA_KEY}.2024`,
+    });
+    expect(longError).toMatchObject({
+      code: JsonRpcErrorCode.ValidationError,
+      data: { reason: 'invalid_key' },
+    });
+    expect(http.calls.some((c) => c.request.url.includes('/availableconstraint/'))).toBe(false);
+
+    // Extra trailing empty segments are trimmed to dimension count before fetching availability
+    const availUrl = `${FAKE_BASE}/availableconstraint/OECD.ELS.HD,DSD_SHA%40DF_SHA/${SHA_KEY}/all/all?mode=available&references=codelist`;
+    http.route({ match: availUrl, respond: () => cacheableJson(SHA_AVAIL_USA_V11) });
+    const trimmed = await runToolContract(oecdGetDatasetInfo, {
+      flow_ref: SHA_FLOW_REF,
+      key: `${SHA_KEY}..`,
+    });
+    expect(trimmed.isError).toBeFalsy();
+    expect(http.calls.some((c) => c.request.url === availUrl)).toBe(true);
+  });
+
+  it('keeps availability on the full UpstreamBudget while 1.5s enrichments time out, and degrades availability HTTP/edition errors cleanly', async () => {
+    vi.useFakeTimers({ now: 0 });
+    routeShaBase();
+    const availUrl = `${FAKE_BASE}/availableconstraint/OECD.ELS.HD,DSD_SHA%40DF_SHA/${SHA_KEY}/all/all?mode=available&references=codelist`;
+    http.reset();
+    http.route(
+      {
+        match: `${FAKE_BASE}/dataflow/OECD.ELS.HD/DSD_SHA@DF_SHA?references=datastructure`,
+        respond: () => Response.json(SHA_DSD_RESPONSE),
+      },
+      {
+        match: `${FAKE_BASE}/dataflow/OECD.ELS.HD/DSD_SHA@DF_SHA/all`,
+        respond: (req) =>
+          new Promise<Response>((_res, rej) => {
+            req.signal.addEventListener('abort', () => rej(req.signal.reason), { once: true });
+          }),
+      },
+      {
+        match: `${FAKE_BASE}/contentconstraint/OECD.ELS.HD/CR_A_DSD_SHA%40DF_SHA/1.1?detail=allstubs`,
+        respond: (req) =>
+          new Promise<Response>((_res, rej) => {
+            req.signal.addEventListener('abort', () => rej(req.signal.reason), { once: true });
+          }),
+      },
+      {
+        match: availUrl,
+        respond: (req) =>
+          new Promise<Response>((resolve, reject) => {
+            const t = setTimeout(() => resolve(Response.json(SHA_AVAIL_USA_V11)), 2500);
+            req.signal.addEventListener(
+              'abort',
+              () => {
+                clearTimeout(t);
+                reject(req.signal.reason);
+              },
+              { once: true },
+            );
+          }),
+      },
+    );
+
+    const pending = runToolContract(oecdGetDatasetInfo, { flow_ref: SHA_FLOW_REF, key: SHA_KEY });
+    await vi.advanceTimersByTimeAsync(3000);
+    const result = await pending;
+
+    expect(result.isError).toBeFalsy();
+    expect(result.structuredContent).toMatchObject({
+      observation_count: 56,
+      time_range: { start: '1970-01-01', end: '2025-12-31' },
+    });
+    expect(result.structuredContent).not.toHaveProperty('published_versions');
+    expect(result.structuredContent).not.toHaveProperty('data_last_updated');
+    expect((result.structuredContent as { notice?: string }).notice).toContain(
+      'Published editions could not be read',
+    );
+    expect((result.structuredContent as { notice?: string }).notice).toContain(
+      'The data last-updated date could not be read',
+    );
+
+    // Availability 503 failure keeps structure intact, omits availability fields, emits notice
+    vi.useRealTimers();
+    initStructureService();
+    http.reset();
+    routeShaBase();
+    http.route({ match: availUrl, respond: () => new Response('Busy', { status: 503 }) });
+    const degraded = await runToolContract(oecdGetDatasetInfo, {
+      flow_ref: SHA_FLOW_REF,
+      key: SHA_KEY,
+    });
+    expect(degraded.isError).toBeFalsy();
+    expect(degraded.structuredContent).not.toHaveProperty('observation_count');
+    expect(degraded.structuredContent).not.toHaveProperty('time_range');
+    const degradedDims = (
+      degraded.structuredContent as { dimensions: Array<Record<string, unknown>> }
+    ).dimensions;
+    expect(degradedDims.every((d) => !('available_count' in d) && !('available_codes' in d))).toBe(
+      true,
+    );
+    expect((degraded.structuredContent as { notice?: string }).notice).toContain(
+      'OECD answered HTTP 503',
+    );
+  });
+
+  it('resolves bare-comma cross-agency related_dataflows via v2 stub read in annotation order, uses warm catalog with 0 requests, and renders format()', async () => {
+    const etrDsd = {
+      data: {
+        dataflows: [
+          {
+            agencyID: 'OECD.CTP.TPS',
+            id: 'DSD_ETR@DF_ETR_XBRD',
+            version: '2.1',
+            name: 'Effective tax rates - cross-border',
+            annotations: [
+              {
+                type: 'RELATED_DATA',
+                title:
+                  'V2/structure/dataflow/,/DSD_RDTAX@DF_RDTAX,DSD_RDTAX@DF_RDSUB,DSD_ETR@DF_ETR_BASELINE,DSD_ETR@DF_ETR_IBRD/latest',
+              },
+            ],
+          },
+        ],
+        dataStructures: DSD_RESPONSE.data.dataStructures,
+      },
+    };
+    const stubUrl = `${FAKE_BASE}/v2/structure/dataflow/*/DSD_RDTAX@DF_RDTAX,DSD_RDTAX@DF_RDSUB,DSD_ETR@DF_ETR_BASELINE,DSD_ETR@DF_ETR_IBRD/latest?detail=allstubs`;
+    let seenStubAccept: string | null = null;
+    http.route(
+      {
+        match: `${FAKE_BASE}/dataflow/OECD.CTP.TPS/DSD_ETR@DF_ETR_XBRD?references=datastructure`,
+        respond: () => cacheableJson(etrDsd),
+      },
+      {
+        match: `${FAKE_BASE}/dataflow/OECD.CTP.TPS/DSD_ETR@DF_ETR_XBRD/all`,
+        respond: () => cacheableJson({ data: { dataflows: etrDsd.data.dataflows } }),
+      },
+      {
+        match: `${FAKE_BASE}/contentconstraint/OECD.CTP.TPS/CR_A_DSD_ETR%40DF_ETR_XBRD/2.1?detail=allstubs`,
+        respond: () => noResultsFound(),
+      },
+      {
+        match: stubUrl,
+        respond: (req) => {
+          seenStubAccept = req.headers.get('accept');
+          // OECD returns stubs sorted alphabetically — tool MUST preserve annotation order!
+          return Response.json(
+            {
+              data: {
+                dataflows: [
+                  {
+                    agencyID: 'OECD.CTP.TPS',
+                    id: 'DSD_ETR@DF_ETR_BASELINE',
+                    name: 'Effective tax rates - Corporate tax statistics',
+                    version: '2.1',
+                  },
+                  {
+                    agencyID: 'OECD.CTP.TPS',
+                    id: 'DSD_ETR@DF_ETR_IBRD',
+                    name: 'Effective tax rates for income based tax incentives',
+                    version: '2.1',
+                  },
+                  {
+                    agencyID: 'OECD.STI.STP',
+                    id: 'DSD_RDTAX@DF_RDSUB',
+                    name: 'Implied tax subsidy rates on R&D expenditures',
+                    version: '1.0',
+                  },
+                  {
+                    agencyID: 'OECD.STI.STP',
+                    id: 'DSD_RDTAX@DF_RDTAX',
+                    name: 'R&D tax expenditure and direct government funding of BERD',
+                    version: '1.0',
+                  },
+                ],
+              },
+            },
+            { headers: { 'cache-control': 'public,max-age=7200' } },
+          );
+        },
+      },
+    );
+
+    const cold = await runToolContract(oecdGetDatasetInfo, { flow_ref: ETR_XBRD_FLOW_REF });
+    expect(cold.isError).toBeFalsy();
+    expect(seenStubAccept).toBe('application/vnd.sdmx.structure+json;version=2.0');
+    expect(http.calls.some((c) => c.request.url === `${FAKE_BASE}/dataflow`)).toBe(false);
+    expect(cold.structuredContent).toMatchObject({
+      related_dataflows: [
+        {
+          flow_ref: 'OECD.STI.STP,DSD_RDTAX@DF_RDTAX',
+          name: 'R&D tax expenditure and direct government funding of BERD',
+        },
+        {
+          flow_ref: 'OECD.STI.STP,DSD_RDTAX@DF_RDSUB',
+          name: 'Implied tax subsidy rates on R&D expenditures',
+        },
+        {
+          flow_ref: 'OECD.CTP.TPS,DSD_ETR@DF_ETR_BASELINE',
+          name: 'Effective tax rates - Corporate tax statistics',
+        },
+        {
+          flow_ref: 'OECD.CTP.TPS,DSD_ETR@DF_ETR_IBRD',
+          name: 'Effective tax rates for income based tax incentives',
+        },
+      ],
+    });
+    const text = (cold.content[0] as { text: string }).text;
+    expect(text).toContain('**Related dataflows:**');
+    expect(text).toContain(
+      '- OECD.STI.STP,DSD_RDTAX@DF_RDTAX — R&D tax expenditure and direct government funding of BERD',
+    );
+    expect(text).not.toContain('\\_');
+
+    // Repeat call uses cached v2 stub response (0 extra stub calls)
+    const stubCallsAfterCold = http.calls.filter((c) => c.request.url === stubUrl).length;
+    expect(stubCallsAfterCold).toBe(1);
+    await runToolContract(oecdGetDatasetInfo, { flow_ref: ETR_XBRD_FLOW_REF });
+    expect(http.calls.filter((c) => c.request.url === stubUrl)).toHaveLength(1);
+  });
+
+  it('degrades stub failure on explicit-agency vs bare-comma RELATED_DATA and ignores self-only / categoryscheme annotations', async () => {
+    const explicitFlow = 'OECD.SDD.NAD,DSD_EGDNA_CONS_HHT@DF_CONS_HHT';
+    const explicitStubUrl = `${FAKE_BASE}/v2/structure/dataflow/OECD.SDD.NAD/DSD_EGDNA_CONS_INC@DF_CONS_INC,DSD_EGDNA_CONS_MSI@DF_CONS_MSI/latest?detail=allstubs`;
+    http.route(
+      {
+        match: `${FAKE_BASE}/dataflow/OECD.SDD.NAD/DSD_EGDNA_CONS_HHT@DF_CONS_HHT?references=datastructure`,
+        respond: () =>
+          Response.json({
+            data: {
+              dataflows: [
+                {
+                  agencyID: 'OECD.SDD.NAD',
+                  id: 'DSD_EGDNA_CONS_HHT@DF_CONS_HHT',
+                  version: '1.0',
+                  annotations: [
+                    {
+                      type: 'RELATED_DATA',
+                      title:
+                        'V2/structure/dataflow/OECD.SDD.NAD/DSD_EGDNA_CONS_INC@DF_CONS_INC,DSD_EGDNA_CONS_HHT@DF_CONS_HHT,DSD_EGDNA_CONS_MSI@DF_CONS_MSI/latest',
+                    },
+                  ],
+                },
+              ],
+              dataStructures: DSD_RESPONSE.data.dataStructures,
+            },
+          }),
+      },
+      {
+        match: `${FAKE_BASE}/dataflow/OECD.SDD.NAD/DSD_EGDNA_CONS_HHT@DF_CONS_HHT/all`,
+        respond: () => new Response('Busy', { status: 503 }),
+      },
+      {
+        match: `${FAKE_BASE}/contentconstraint/OECD.SDD.NAD/CR_A_DSD_EGDNA_CONS_HHT%40DF_CONS_HHT/1.0?detail=allstubs`,
+        respond: () => noResultsFound(),
+      },
+      { match: explicitStubUrl, respond: () => new Response('Busy', { status: 503 }) },
+    );
+
+    const degradedExplicit = await runToolContract(oecdGetDatasetInfo, { flow_ref: explicitFlow });
+    expect(degradedExplicit.isError).toBeFalsy();
+    // Self-link stripped; explicit-agency links survive without `name`; notices combined
+    expect(degradedExplicit.structuredContent).toMatchObject({
+      related_dataflows: [
+        { flow_ref: 'OECD.SDD.NAD,DSD_EGDNA_CONS_INC@DF_CONS_INC' },
+        { flow_ref: 'OECD.SDD.NAD,DSD_EGDNA_CONS_MSI@DF_CONS_MSI' },
+      ],
+    });
+    const rels = (
+      degradedExplicit.structuredContent as { related_dataflows: Array<Record<string, unknown>> }
+    ).related_dataflows;
+    expect(rels.every((r) => !('name' in r))).toBe(true);
+    expect((degradedExplicit.structuredContent as { notice?: string }).notice).toContain(
+      'Published editions could not be read',
+    );
+    expect((degradedExplicit.structuredContent as { notice?: string }).notice).toContain(
+      'Related dataflow',
+    );
+
+    // Self-only + categoryscheme flow omits related_dataflows and issues 0 v2 stub requests
+    initStructureService();
+    http.reset();
+    http.route({
+      match: `${FAKE_BASE}/dataflow/OECD.CTP.TPS/DSD_REV_COMP_OECD@DF_RSOECD?references=datastructure`,
+      respond: () =>
+        Response.json({
+          data: {
+            dataflows: [
+              {
+                agencyID: 'OECD.CTP.TPS',
+                id: 'DSD_REV_COMP_OECD@DF_RSOECD',
+                annotations: [
+                  {
+                    type: 'RELATED_DATA',
+                    title: 'categoryscheme/OECD/OECDCS1/latest/TAX?references=dataflow',
+                  },
+                  {
+                    type: 'RELATED_DATA',
+                    title: 'V2/structure/dataflow/OECD.CTP.TPS/DSD_REV_COMP_OECD@DF_RSOECD/latest',
+                  },
+                ],
+              },
+            ],
+            dataStructures: DSD_RESPONSE.data.dataStructures,
+          },
+        }),
+    });
+    const selfOnly = await runToolContract(oecdGetDatasetInfo, { flow_ref: RSOECD_FLOW_REF });
+    expect(selfOnly.isError).toBeFalsy();
+    expect(selfOnly.structuredContent).not.toHaveProperty('related_dataflows');
+    expect(selfOnly.structuredContent).not.toHaveProperty('notice');
+    expect(http.calls.some((c) => c.request.url.includes('/v2/structure/dataflow/'))).toBe(false);
+  });
+
+  it('handles exact 20/21 inline threshold, dot-only key + case-only _t notice escaping, warm catalog peek, and passes definition linter', async () => {
+    const boundaryFlow = 'OECD.TEST,DSD_BOUND@DF_BOUND';
+    const codes20 = Array.from({ length: 20 }, (_, i) => (i === 0 ? '_T' : `C${i}`));
+    const codes21 = Array.from({ length: 21 }, (_, i) => `P${i}`);
+    http.route(
+      {
+        match: `${FAKE_BASE}/dataflow/OECD.TEST/DSD_BOUND@DF_BOUND?references=datastructure`,
+        respond: () =>
+          cacheableJson({
+            data: {
+              dataflows: [
+                {
+                  agencyID: 'OECD.TEST',
+                  id: 'DSD_BOUND@DF_BOUND',
+                  annotations: [
+                    {
+                      type: 'RELATED_DATA',
+                      title: 'V2/structure/dataflow/,/DSD_COMP@DF_COMP/latest',
+                    },
+                  ],
+                },
+              ],
+              dataStructures: [
+                {
+                  id: 'DSD_BOUND',
+                  dataStructureComponents: {
+                    dimensionList: {
+                      dimensions: [
+                        {
+                          id: 'EXACT_20',
+                          position: 0,
+                          name: 'Exactly twenty',
+                          localRepresentation: {
+                            enumeration:
+                              'urn:sdmx:org.sdmx.infomodel.codelist.Codelist=OECD:CL_20(1.0)',
+                          },
+                        },
+                        {
+                          id: 'OVER_21',
+                          position: 1,
+                          name: 'Twenty one',
+                          localRepresentation: {
+                            enumeration:
+                              'urn:sdmx:org.sdmx.infomodel.codelist.Codelist=OECD:CL_21(1.0)',
+                          },
+                        },
+                      ],
+                    },
+                  },
+                },
+              ],
+            },
+          }),
+      },
+      {
+        match: `${FAKE_BASE}/dataflow`,
+        respond: () =>
+          cacheableJson({
+            data: {
+              dataflows: [
+                {
+                  agencyID: 'OECD.OTHER',
+                  id: 'DSD_COMP@DF_COMP',
+                  name: 'Companion *flow* [test]',
+                },
+              ],
+            },
+          }),
+      },
+      {
+        match: `${FAKE_BASE}/availableconstraint/OECD.TEST,DSD_BOUND%40DF_BOUND/_t./all/all?mode=available&references=codelist`,
+        respond: () =>
+          cacheableJson({
+            data: {
+              contentConstraints: [
+                {
+                  annotations: [{ id: 'obs_count', title: '10', type: 'sdmx_metrics' }],
+                  cubeRegions: [
+                    {
+                      isIncluded: true,
+                      keyValues: [
+                        { id: 'EXACT_20', values: codes20 },
+                        { id: 'OVER_21', values: codes21 },
+                      ],
+                    },
+                  ],
+                },
+              ],
+              codelists: [
+                {
+                  agencyID: 'OECD',
+                  id: 'CL_20',
+                  version: '1.0',
+                  codes: codes20.map((id) => ({ id, name: id === '_T' ? 'Total' : `Item ${id}` })),
+                },
+                {
+                  agencyID: 'OECD',
+                  id: 'CL_21',
+                  version: '1.0',
+                  codes: codes21.map((id) => ({ id, name: `Over ${id}` })),
+                },
+              ],
+            },
+          }),
+      },
+      {
+        match: `${FAKE_BASE}/availableconstraint/OECD.TEST,DSD_BOUND%40DF_BOUND/all/all/all?mode=available&references=codelist`,
+        respond: () =>
+          cacheableJson({
+            data: {
+              contentConstraints: [
+                {
+                  annotations: [{ id: 'obs_count', title: '10', type: 'sdmx_metrics' }],
+                  cubeRegions: [
+                    {
+                      isIncluded: true,
+                      keyValues: [{ id: 'EXACT_20', values: codes20 }],
+                    },
+                  ],
+                },
+              ],
+              codelists: [
+                {
+                  agencyID: 'OECD',
+                  id: 'CL_20',
+                  version: '1.0',
+                  codes: codes20.map((id) => ({ id, name: id === '_T' ? 'Total' : `Item ${id}` })),
+                },
+              ],
+            },
+          }),
+      },
+    );
+
+    // Warm catalog first -> related_dataflows resolves with 0 v2 stub requests
+    await getStructureService().fetchDataflows(new UpstreamBudget());
+
+    const res = await runToolContract(oecdGetDatasetInfo, {
+      flow_ref: boundaryFlow,
+      key: '_t.',
+    });
+    expect(res.isError).toBeFalsy();
+    expect(http.calls.some((c) => c.request.url.includes('/v2/structure/dataflow/'))).toBe(false);
+    const sc = res.structuredContent as {
+      dimensions: Array<{ available_codes?: unknown[]; available_count?: number; id: string }>;
+      notice?: string;
+      related_dataflows?: Array<{ flow_ref: string; name?: string }>;
+    };
+    expect(sc.dimensions[0]?.available_count).toBe(20);
+    expect(sc.dimensions[0]?.available_codes).toHaveLength(20);
+    expect(sc.dimensions[1]?.available_count).toBe(21);
+    expect(sc.dimensions[1]?.available_codes).toBeUndefined();
+    expect(sc.related_dataflows).toEqual([
+      { flow_ref: 'OECD.OTHER,DSD_COMP@DF_COMP', name: 'Companion *flow* [test]' },
+    ]);
+    expect(sc.notice).toContain('EXACT_20 "_t" matches "_T" only by case');
+    expect(sc.notice).toContain('OVER_21: 21');
+    expect(sc.notice).not.toContain('EXACT_20: 20');
+    const text = res.content.map((b) => (b as { text?: string }).text ?? '').join('\n');
+    // enrichmentTrailer wraps "_t" and "_T" in code spans without \_
+    expect(text).toContain('"`_t`"');
+    expect(text).toContain('"`_T`"');
+    expect(text).not.toContain('\\_t');
+    expect(text).not.toContain('\\_T');
+    // Markdown metacharacters in related dataflow name are escaped
+    expect(text).toContain('Companion \\*flow\\* \\[test\\]');
+
+    // Dot-only key ".." on 2-dim flow (3 segments != 2) triggers dotOnlyKeyNotice
+    const dotOnly = await runToolContract(oecdGetDatasetInfo, {
+      flow_ref: boundaryFlow,
+      key: '..',
+    });
+    expect(dotOnly.isError).toBeFalsy();
+    expect((dotOnly.structuredContent as { notice?: string }).notice).toContain(
+      'The dot-only key has 3 segments; this dataflow has 2 dimensions. Selected all series.',
+    );
+
+    // Definition linter reports zero errors and zero warnings (format-parity + describe-on-fields)
+    const report = validateDefinitions({ tools: [oecdGetDatasetInfo] });
+    expect(report.errors).toEqual([]);
+    expect(report.warnings).toEqual([]);
+  });
+
+  it('#95: resolves archived OECD dataflow (case-insensitive) via /archive/rest with key availability, archived: true, and non-updated notice', async () => {
+    const archiveRoot = `${FAKE_BASE}/archive/rest`;
+    http.route(
+      {
+        match: `${archiveRoot}/dataflow/OECD/DF_EO83_OUTLOOK83?references=datastructure`,
+        respond: () =>
+          cacheableJson({
+            data: {
+              dataflows: [
+                {
+                  agencyID: 'OECD',
+                  id: 'DF_EO83_OUTLOOK83',
+                  version: '1.0',
+                  name: 'Economic Outlook No 83 - June 2008 - Public version',
+                },
+              ],
+              dataStructures: [
+                {
+                  id: 'DSD_EO83_OUTLOOK83',
+                  dataStructureComponents: {
+                    dimensionList: {
+                      dimensions: [
+                        {
+                          id: 'LOCATION',
+                          position: 0,
+                          conceptIdentity:
+                            'urn:sdmx:org.sdmx.infomodel.conceptscheme.Concept=OECD:CS_EO83_OUTLOOK83(1.0).LOCATION',
+                          localRepresentation: {
+                            enumeration:
+                              'urn:sdmx:org.sdmx.infomodel.codelist.Codelist=OECD:CL_EO83_OUTLOOK83__LOCATION(1.0)',
+                          },
+                        },
+                        { id: 'VARIABLE', position: 1 },
+                        { id: 'FREQUENCY', position: 2 },
+                      ],
+                      timeDimensions: [{ id: 'TIME_PERIOD', position: 3 }],
+                    },
+                  },
+                },
+              ],
+            },
+          }),
+      },
+      {
+        match: `${archiveRoot}/conceptscheme/OECD/CS_EO83_OUTLOOK83/1.0`,
+        respond: () =>
+          cacheableJson({
+            data: {
+              conceptSchemes: [
+                {
+                  id: 'CS_EO83_OUTLOOK83',
+                  concepts: [{ id: 'LOCATION', name: 'Country' }],
+                },
+              ],
+            },
+          }),
+      },
+      {
+        match: `${archiveRoot}/dataflow/OECD/DF_EO83_OUTLOOK83/all`,
+        respond: () =>
+          cacheableJson({
+            data: {
+              dataflows: [{ agencyID: 'OECD', id: 'DF_EO83_OUTLOOK83', version: '1.0' }],
+            },
+          }),
+      },
+      {
+        match: `${archiveRoot}/contentconstraint/OECD/CR_A_DF_EO83_OUTLOOK83/1.0?detail=allstubs`,
+        respond: () =>
+          cacheableJson({
+            data: { contentConstraints: [{ validFrom: '2024-04-26T16:13:25Z' }] },
+          }),
+      },
+      {
+        match: `${archiveRoot}/availableconstraint/OECD,DF_EO83_OUTLOOK83/USA..A/all/all?mode=available&references=codelist`,
+        respond: () =>
+          cacheableJson({
+            data: {
+              contentConstraints: [
+                {
+                  annotations: [{ id: 'obs_count', title: '9251', type: 'sdmx_metrics' }],
+                  constraintAttachment: {
+                    dataflows: [
+                      'urn:sdmx:org.sdmx.infomodel.datastructure.Dataflow=OECD:DF_EO83_OUTLOOK83(1.0)',
+                    ],
+                  },
+                  cubeRegions: [
+                    {
+                      isIncluded: true,
+                      keyValues: [
+                        { id: 'LOCATION', values: ['USA', 'FRA'] },
+                        { id: 'VARIABLE', values: ['GDPV', 'UNR'] },
+                        { id: 'FREQUENCY', values: ['A'] },
+                        {
+                          id: 'TIME_PERIOD',
+                          timeRange: {
+                            startPeriod: { period: '1960-01-01T00:00:00' },
+                            endPeriod: { period: '2009-12-31T23:59:59' },
+                          },
+                        },
+                      ],
+                    },
+                  ],
+                },
+              ],
+              codelists: [
+                {
+                  agencyID: 'OECD',
+                  id: 'CL_EO83_OUTLOOK83__LOCATION',
+                  version: '1.0',
+                  codes: [
+                    { id: 'USA', name: 'United States' },
+                    { id: 'FRA', name: 'France' },
+                  ],
+                },
+              ],
+            },
+          }),
+      },
+    );
+
+    const res = await runToolContract(oecdGetDatasetInfo, {
+      flow_ref: 'oecd,DF_EO83_OUTLOOK83',
+      key: 'USA..A',
+    });
+    expect(res.isError).toBeFalsy();
+    expect(res.structuredContent).toMatchObject({
+      flow_ref: 'oecd,DF_EO83_OUTLOOK83',
+      archived: true,
+      version: '1.0',
+      data_last_updated: '2024-04-26T16:13:25Z',
+      observation_count: 9251,
+      time_range: { start: '1960-01-01', end: '2009-12-31' },
+      notice: expect.stringContaining('archived OECD dataflow that OECD no longer updates'),
+    });
+    const sc = res.structuredContent as {
+      dimensions: Array<{ available_codes?: Array<{ id: string; name: string }>; id: string }>;
+    };
+    expect(sc.dimensions[0]?.available_codes).toEqual([
+      { id: 'USA', name: 'United States' },
+      { id: 'FRA', name: 'France' },
+    ]);
+    const text = res.content.map((b) => (b as { text?: string }).text ?? '').join('\n');
+    expect(text).toContain('Status: archived (no longer updated by OECD)');
+    expect(text).toContain('archived OECD dataflow that OECD no longer updates');
   });
 });
