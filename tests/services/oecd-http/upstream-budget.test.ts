@@ -140,7 +140,7 @@ describe('UpstreamBudget', () => {
       expect(ladder.settledAtMs).toBe(30_000);
       expect(error).toMatchObject({
         code: JsonRpcErrorCode.RateLimited,
-        data: { retryAfter: '30', status: 429 },
+        data: { retryAfter: 30, status: 429 },
       });
       expect(upstreamRefusal(error)).toEqual({ message: THROTTLE_BODY, reason: 'rate_limited' });
     });
@@ -389,7 +389,7 @@ describe('UpstreamBudget', () => {
       expect(fake.requests).toHaveLength(1);
       expect(error).toMatchObject({
         code: JsonRpcErrorCode.RateLimited,
-        data: { retryAfter: '20' },
+        data: { retryAfter: 20 },
       });
     });
 

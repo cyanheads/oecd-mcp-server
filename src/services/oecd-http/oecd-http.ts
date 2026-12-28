@@ -236,19 +236,22 @@ export function upstreamRefusal(
  * Reconcile an upstream HTTP failure with what `withRetry` treats as transient.
  *
  * One of OECD's responses is otherwise taken at face value and shouldn't be: a
- * throttled request comes back `429 Retry-After: 0`, and the honored hint
- * collapses the backoff so all three attempts fire inside a few milliseconds
- * and every one is refused. Moving it outside the scheduler's `retryAfter`
- * field restores exponential backoff while retaining the received header.
+ * throttled request comes back `429 Retry-After: 0` (which `fetchWithTimeout`
+ * normalizes to `data.retryAfter: 0`), and the honored hint collapses the
+ * backoff so all three attempts fire inside a few milliseconds and every one is
+ * refused. Moving it outside the scheduler's `retryAfter` field restores
+ * exponential backoff while retaining the received wait in `receivedRetryAfter`.
  */
 export function retryableUpstreamFailure(err: unknown): unknown {
   if (!(err instanceof McpError)) return err;
   const { retryAfter, ...withoutHint } = err.data ?? {};
-  if (typeof retryAfter !== 'string' || !/^0+$/.test(retryAfter.trim())) return err;
+  const isZero =
+    retryAfter === 0 || (typeof retryAfter === 'string' && /^0+$/.test(retryAfter.trim()));
+  if (!isZero) return err;
   return new McpError(
     err.code,
     err.message,
-    { ...withoutHint, receivedRetryAfter: retryAfter },
+    { ...withoutHint, receivedRetryAfter: 0 },
     {
       cause: err,
     },

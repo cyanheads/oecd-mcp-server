@@ -361,30 +361,36 @@ describe('fetchOecd cancellation', () => {
 });
 
 describe('retryableUpstreamFailure', () => {
-  it('drops a Retry-After of 0, which would collapse the backoff to nothing', () => {
-    const throttled = new McpError(JsonRpcErrorCode.RateLimited, 'Too many requests', {
-      retryAfter: '0',
-      status: 429,
-    });
+  it.each([0, '0', '00', ' 0 '])(
+    'drops a Retry-After of %j, which would collapse the backoff to nothing',
+    (retryAfter) => {
+      const throttled = new McpError(JsonRpcErrorCode.RateLimited, 'Too many requests', {
+        retryAfter,
+        status: 429,
+      });
 
-    const restated = retryableUpstreamFailure(throttled) as McpError;
+      const restated = retryableUpstreamFailure(throttled) as McpError;
 
-    expect(restated).not.toBe(throttled);
-    expect(restated.code).toBe(JsonRpcErrorCode.RateLimited);
-    expect(restated.data?.retryAfter).toBeUndefined();
-    expect(restated.data?.receivedRetryAfter).toBe('0');
-    expect(restated.data?.status).toBe(429);
-    expect(restated.cause).toBe(throttled);
-  });
+      expect(restated).not.toBe(throttled);
+      expect(restated.code).toBe(JsonRpcErrorCode.RateLimited);
+      expect(restated.data?.retryAfter).toBeUndefined();
+      expect(restated.data?.receivedRetryAfter).toBe(0);
+      expect(restated.data?.status).toBe(429);
+      expect(restated.cause).toBe(throttled);
+    },
+  );
 
-  it('keeps a Retry-After the caller can actually wait out', () => {
-    const throttled = new McpError(JsonRpcErrorCode.RateLimited, 'Too many requests', {
-      retryAfter: '120',
-      status: 429,
-    });
+  it.each([1, 120, '120'])(
+    'keeps a Retry-After (%j) the caller can actually wait out',
+    (retryAfter) => {
+      const throttled = new McpError(JsonRpcErrorCode.RateLimited, 'Too many requests', {
+        retryAfter,
+        status: 429,
+      });
 
-    expect(retryableUpstreamFailure(throttled)).toBe(throttled);
-  });
+      expect(retryableUpstreamFailure(throttled)).toBe(throttled);
+    },
+  );
 
   it('passes a non-McpError through untouched', () => {
     const network = new Error('socket hang up');
