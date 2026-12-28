@@ -2,9 +2,10 @@
 
 **Server:** oecd-mcp-server
 **Version:** 0.8.2
-**Framework:** [@cyanheads/mcp-ts-core](https://www.npmjs.com/package/@cyanheads/mcp-ts-core) `^0.13.27`
-**Engines:** Bun ≥1.4.4, Node ≥24.0.0
-**MCP SDK:** `@modelcontextprotocol/server` `^2.5.0`
+**Surface:** 9 tools, 1 resource, 1 published skill (`oecd-guide`)
+**Framework:** [@cyanheads/mcp-ts-core](https://www.npmjs.com/package/@cyanheads/mcp-ts-core) `^0.13.29`
+**Engines:** Bun ≥1.5.0, Node ≥24.0.0
+**MCP SDK:** `@modelcontextprotocol/server` `^2.6.0`
 **Zod:** `^4.6.7`
 
 > **Read the framework docs first:** `node_modules/@cyanheads/mcp-ts-core/CLAUDE.md` contains the full API reference — builders, Context, error codes, exports, patterns. This file covers server-specific conventions only.
@@ -233,40 +234,46 @@ See framework CLAUDE.md and the `api-errors` skill for the full auto-classificat
 
 ```text
 src/
-  index.ts                              # createApp() entry point
+  index.ts                              # createApp() entry point (9 tools, 1 resource, skills: 'skills')
   config/
     server-config.ts                    # Server-specific env vars (OECD_BASE_URL, OECD_TIMEOUT_MS, OECD_DATAFRAME_DROP_ENABLED, OECD_CLAMP_LIMITS)
   services/
     oecd-http/
       oecd-http.ts                      # Shared OECD fetch boundary (timeout, retry classification, upstream reasons)
       upstream-budget.ts                # One upstream budget per tool call: a deadline over every request, retry, and backoff
-      external-service-root.ts          # Origin check a delegated service root passes before it is addressed
+      external-service-root.ts          # Delegated service-root origin check plus archiveServiceRoot / isArchivedAgency
     oecd-structure/
-      oecd-structure-service.ts         # OECD SDMX structure API (dataflows, data structures, codelists)
-      response-cache.ts                 # In-process cache of decoded structure responses, bounded in bytes
-      availability.ts                   # availableconstraint read: codes with data for a key, and the no-data diagnosis
+      oecd-structure-service.ts         # OECD SDMX structure API (dataflows, topics, datastructures, codelists, related stubs)
+      response-cache.ts                 # In-process cache of decoded structure responses, bounded at 64 MiB
+      availability.ts                   # availableconstraint reads (with optional attached codelists) and no-data diagnosis
+      methodology.ts                    # SDMX-JSON v2 reference metadata (MSD) fetch, decoding, local key/topic filtering
+      dataflow-description.ts           # Linear-time HTML-to-plain/Markdown description converter
+      dataflow-version.ts               # SDMX edition validation and Dataflow URN version parsing
       types.ts                          # Structure domain types
     oecd-data/
-      oecd-data-service.ts              # OECD SDMX data API (observations, SDMX-JSON decoding)
+      oecd-data-service.ts              # OECD SDMX data API (observations, SDMX-JSON decoding, archive/delegated routing)
       types.ts                          # Data domain types
     canvas-accessor/
-      canvas-accessor.ts                # DataCanvas instance accessor for tools
+      canvas-accessor.ts                # DataCanvas instance accessor and bounded tenant-scoped staged-table provenance
   utils/
+    code-span.ts                        # CommonMark inline code spans, table-cell escaping, notice rendering, filtered error literals
     count-limit.ts                      # limit and last_n_observations caps and notices (OECD_CLAMP_LIMITS)
     fold-text.ts                        # Linear-time Unicode folding (case, accents, apostrophes, dashes, NBSP)
+    format-dataflow-description.ts      # Markdown block and link escaping for dataflow abstracts and methodology notes
+    format-table.ts                     # Markdown table and blank-cell-preserving JSON rendering for content[]
     word-start-text.ts                  # Folded word-start token matching, camelCase tracking, uncovered-word ranking
-    format-table.ts                     # Markdown table rendering for content[]
   mcp-server/
-    tools/definitions/
-      list-agencies.tool.ts             # oecd_list_agencies
-      search-datasets.tool.ts           # oecd_search_datasets
-      get-dataset-info.tool.ts          # oecd_get_dataset_info
-      get-dimension-values.tool.ts      # oecd_get_dimension_values
-      query-dataset.tool.ts             # oecd_query_dataset (stages large results on DataCanvas)
-      dataframe-describe.tool.ts        # oecd_dataframe_describe
+    tools/definitions/                  # 9 tools
+      list-agencies.tool.ts             # oecd_list_agencies (active agencies)
+      search-datasets.tool.ts           # oecd_search_datasets (keyword, OECDCS1 topic, exact ID, archive search)
+      get-dataset-info.tool.ts          # oecd_get_dataset_info (structure, related dataflows, optional key availability)
+      get-dimension-values.tool.ts      # oecd_get_dimension_values (codes, hierarchy parents, availability, aliases/rewrites)
+      get-methodology.tool.ts           # oecd_get_methodology (SDMX v2 reference metadata notes, local key/topic filter)
+      query-dataset.tool.ts             # oecd_query_dataset (observations, DataCanvas staging with provenance)
+      dataframe-describe.tool.ts        # oecd_dataframe_describe (staged tables, columns, query provenance)
       dataframe-query.tool.ts           # oecd_dataframe_query
       dataframe-drop.tool.ts            # oecd_dataframe_drop (opt-in: OECD_DATAFRAME_DROP_ENABLED)
-    resources/definitions/
+    resources/definitions/              # 1 resource
       dataflow.resource.ts              # oecd://dataflow/{agency_id}/{flow_id}
 ```
 
@@ -359,7 +366,7 @@ When you complete a skill's checklist, check the boxes and add a completion time
 | `bun run format` | Auto-fix formatting (safe fixes only) |
 | `bun run format:unsafe` | Also apply Biome's unsafe autofixes — review the diff; they can change behavior |
 | `bun run lint:mcp` | Run the MCP definition linter standalone (rule catalog: `api-linter` skill) |
-| `bun run lint:packaging` | Packaging surface checks — `package.json` `author`, `server.json`/`manifest.json` env-var parity, `.mcpbignore` coverage, plugin manifests, the published `skills/` tree (run by devcheck) |
+| `bun run lint:packaging` | Packaging surface checks — `package.json` `author`, `server.json`/`manifest.json` env-var parity, `.mcpbignore` coverage, plugin manifests, the published `skills/` tree, one `@opentelemetry/api` version for the framework and the OTel SDK (run by devcheck) |
 | `bun run list-skills` | Print the skill registry |
 | `bun run test` | Run tests (Vitest — use `bun run test`, not `bun test`) |
 | `bun run start:stdio` | Production mode (stdio) |
@@ -375,7 +382,7 @@ When you complete a skill's checklist, check the boxes and add a completion time
 
 ## Bundling
 
-`npm run bundle` produces a `.mcpb` extension bundle for one-click install in Claude Desktop. `mcpb pack` reads `.mcpbignore`, not `.gitignore`, so every root path the bundle must not ship — source, tests, docs, caches, logs, agent docs, plugin manifests, gitignored local files — needs a root-anchored line there (`/docs/`, never `docs/`, which also strips `node_modules/*/docs/`); `lint:packaging` names each missing or unanchored line. Root `skills/` ships on purpose. The pack step is followed by `scripts/clean-mcpb.ts`, which prunes dev dependencies (`mcpb clean`) and strips five classes of `node_modules/**` content that root-anchored `.mcpbignore` patterns cannot reach: dependency-shipped agent docs — `framework-skills/`, `skills/`, `.claude/`, `.agents/`, `AGENTS.md`, and `CLAUDE.md` at a package's root, and `SKILL.md` anywhere (a `skills/` deeper in a package is runtime code — the MCP SDK's `dist/ext/skills/` — and ships, which `tests/scripts/bundle-agent-docs.test.ts` pins); platform-specific native bindings, which would otherwise lock the bundle to the platform it was packed on; node-gyp build output beside a `binding.gyp` (`config.gypi`, Makefiles, `obj.target/`, `.deps/`, object files and debug symbols), which records the packing machine's paths — compiled `*.node` addons stay; build-only package files — the framework's `changelog/`, `scripts/`, `templates/`, and config bases (`biome.json`, `vitest.config.base.mjs`, `config/tsconfig.base.json`), and `better-sqlite3`'s `deps/` and `src/` C sources; and dependency test suites (`test/`, `tests/`, `__tests__/` at a package's root, and `*.test.*` / `*.spec.*` scripts). The bundle therefore ships without DuckDB's native binding and sets `CANVAS_PROVIDER_TYPE=none`; queries return inline data and canvas tools report `canvas_disabled`. MCPB is stdio-only — HTTP and Cloudflare Workers deployments are unaffected. Consumers who don't need it can delete `manifest.json` and `.mcpbignore`; `lint:packaging` skips cleanly.
+`npm run bundle` produces a `.mcpb` extension bundle for one-click install in Claude Desktop. `mcpb pack` reads `.mcpbignore`, not `.gitignore`, so every root path the bundle must not ship — source, tests, docs, caches, logs, agent docs, plugin manifests, gitignored local files — needs a root-anchored line there (`/docs/`, never `docs/`, which also strips `node_modules/*/docs/`); `lint:packaging` names each missing or unanchored line. Root `skills/` ships on purpose. The pack step is followed by `scripts/clean-mcpb.ts`, which prunes dev dependencies (`mcpb clean`) and strips five classes of `node_modules/**` content that root-anchored `.mcpbignore` patterns cannot reach: dependency-shipped agent docs — `framework-skills/`, `skills/`, `.claude/`, `.agents/`, `AGENTS.md`, and `CLAUDE.md` at a package's root, and `SKILL.md` anywhere (a `skills/` deeper in a package is runtime code — the MCP SDK's `dist/ext/skills/` — and ships, which `tests/scripts/bundle-agent-docs.test.ts` pins); platform-specific native bindings, which would otherwise lock the bundle to the platform it was packed on; node-gyp build output beside a `binding.gyp` (`config.gypi`, Makefiles, `obj.target/`, `.deps/`, object files and debug symbols), which records the packing machine's paths — compiled `*.node` addons stay; build-only package files — the framework's `changelog/`, `scripts/`, `templates/`, and config bases (`biome.json`, `vitest.config.base.mjs`, `config/tsconfig.base.json`), and `better-sqlite3`'s `deps/` and `src/` C sources; and dependency test suites — a `test/`, `tests/`, or `__tests__/` directory at a package's root, and `*.test.*` and `*.spec.*` scripts anywhere (a `tests/` deeper in a package can be runtime code and stays). The bundle therefore ships without DuckDB's native binding and sets `CANVAS_PROVIDER_TYPE=none`; queries return inline data and canvas tools report `canvas_disabled`. MCPB is stdio-only — HTTP and Cloudflare Workers deployments are unaffected. Consumers who don't need it can delete `manifest.json` and `.mcpbignore`; `lint:packaging` skips cleanly.
 
 **Adding an env var requires both files:** `server.json` (registry discovery, `environmentVariables[]`) and `manifest.json` (bundle install UX, `mcp_config.env` + `user_config`). `lint:packaging` (run by `devcheck`) verifies the env var names match, that every `user_config` option is wired into `mcp_config.env` as `"X": "${user_config.X}"` (the host substitutes nothing else — `"${X}"` reaches the server as that literal string), and that an optional string option carries `"default": ""`.
 
@@ -432,7 +439,7 @@ import { getMyService } from '@/services/my-domain/my-service.js';
 ## Checklist
 
 - [ ] Zod schemas: all fields have `.describe()`, only JSON-Schema-serializable types (no `z.custom()`, `z.date()`, `z.bigint()`, `z.symbol()`, `z.void()`, `z.map()`, `z.set()`, `z.function()`, `z.nan()`; no `.transform()` in `output`, though one in `input` lists as its input type)
-- [ ] Optional nested objects: handler guards for empty inner values from form-based clients (`if (input.obj?.field && ...)`, not just `if (input.obj)`). When regex/length constraints matter, use `z.union([z.literal(''), z.string().regex(...).describe(...)])` — literal variants are exempt from `describe-on-fields`.
+- [ ] Optional nested objects: handler guards for empty inner values from form-based clients (`if (input.obj?.field && ...)`, not just `if (input.obj)`). Regex/length constraints: declare them plainly on a `readOnlyHint: true` tool, where the framework reads a refused `''` as unset; on a tool that writes, wrap the field in the `blankAsUnset` helper from `add-tool`.
 - [ ] JSDoc `@fileoverview` + `@module` on every file
 - [ ] `ctx.log` for logging, `ctx.state` for storage
 - [ ] Handlers throw on failure — error factories or plain `Error`, no try/catch

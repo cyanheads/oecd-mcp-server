@@ -1,13 +1,13 @@
 <div align="center">
   <h1>@cyanheads/oecd-mcp-server</h1>
   <p><b>Search, explore, and query 1,500+ OECD statistical datasets (national accounts, employment, trade, education, health) from the OECD SDMX API via MCP. STDIO or Streamable HTTP.</b>
-  <div>8 Tools • 1 Resource • 1 Skill</div>
+  <div>9 Tools • 1 Resource • 1 Skill</div>
   </p>
 </div>
 
 <div align="center">
 
-[![Version](https://img.shields.io/badge/Version-0.8.2-blue.svg?style=flat-square)](./CHANGELOG.md) [![License](https://img.shields.io/badge/License-Apache%202.0-orange.svg?style=flat-square)](./LICENSE) [![Docker](https://img.shields.io/badge/Docker-ghcr.io-2496ED?style=flat-square&logo=docker&logoColor=white)](https://github.com/users/cyanheads/packages/container/package/oecd-mcp-server) [![MCP SDK](https://img.shields.io/badge/MCP%20SDK-^2.5.0-green.svg?style=flat-square)](https://modelcontextprotocol.io/) [![npm](https://img.shields.io/npm/v/@cyanheads/oecd-mcp-server?style=flat-square&logo=npm&logoColor=white)](https://www.npmjs.com/package/@cyanheads/oecd-mcp-server) [![TypeScript](https://img.shields.io/badge/TypeScript-^7.1.2-3178C6.svg?style=flat-square)](https://www.typescriptlang.org/) [![Bun](https://img.shields.io/badge/Bun-v1.4.4-blueviolet.svg?style=flat-square)](https://bun.sh/)
+[![Version](https://img.shields.io/badge/Version-0.8.2-blue.svg?style=flat-square)](./CHANGELOG.md) [![License](https://img.shields.io/badge/License-Apache%202.0-orange.svg?style=flat-square)](./LICENSE) [![Docker](https://img.shields.io/badge/Docker-ghcr.io-2496ED?style=flat-square&logo=docker&logoColor=white)](https://github.com/users/cyanheads/packages/container/package/oecd-mcp-server) [![MCP SDK](https://img.shields.io/badge/MCP%20SDK-^2.6.0-green.svg?style=flat-square)](https://modelcontextprotocol.io/) [![npm](https://img.shields.io/npm/v/@cyanheads/oecd-mcp-server?style=flat-square&logo=npm&logoColor=white)](https://www.npmjs.com/package/@cyanheads/oecd-mcp-server) [![TypeScript](https://img.shields.io/badge/TypeScript-^7.1.2-3178C6.svg?style=flat-square)](https://www.typescriptlang.org/) [![Bun](https://img.shields.io/badge/Bun-v1.5.0-blueviolet.svg?style=flat-square)](https://bun.sh/)
 
 </div>
 
@@ -29,20 +29,21 @@
 
 ## Overview
 
-OECD statistics across 1,500+ datasets on national accounts, employment, trade, education, and health. Search datasets, inspect their dimensions, query observations, and run SQL over large multi-country time series. No API key required.
+OECD statistics across 1,500+ active datasets (plus OECD’s retired archive) covering national accounts, employment, trade, education, health, and more. Search datasets by keyword, OECD topic, or exact ID, inspect dimensions and availability, read SDMX reference metadata notes, query observations, and run SQL over large multi-country time series. No API key required.
 
 ### Tools
 
-Five discovery and data tools plus three DataCanvas tools for large query results:
+Six discovery, metadata, and data tools plus three DataCanvas tools for large query results:
 
 | Tool | Description |
 |:-----|:------------|
-| `oecd_list_agencies` | List OECD SDMX agencies with their directorate and the number of dataflows each publishes |
-| `oecd_search_datasets` | Search 1,500+ OECD dataflows by keyword or theme, or list an agency's or the catalog's dataflows |
-| `oecd_get_dataset_info` | Fetch a dataflow's name, full description, linked resources, dimensions, key order, and codelist references |
+| `oecd_list_agencies` | List active OECD SDMX agencies with their directorate and active dataflow count |
+| `oecd_search_datasets` | Search OECD dataflows by keyword, `OECD:OECDCS1` topic, or exact ID, or list active or archived dataflows |
+| `oecd_get_dataset_info` | Fetch a dataflow's metadata, dimensions, key order, related dataflows, and optional per-dimension availability |
 | `oecd_get_dimension_values` | Fetch valid codes, labels, and hierarchy parents for one dimension (countries, measures, regions) |
+| `oecd_get_methodology` | Fetch OECD SDMX reference metadata notes (definitions, sources, series breaks, projection cut-offs, contacts) |
 | `oecd_query_dataset` | Fetch observations filtered by dimension key, time range, or latest N per series; spills large results to DataCanvas |
-| `oecd_dataframe_describe` | List DataCanvas tables and columns staged by `oecd_query_dataset` |
+| `oecd_dataframe_describe` | List DataCanvas tables, query provenance, and columns staged by `oecd_query_dataset` |
 | `oecd_dataframe_query` | Run a read-only SQL SELECT against DataCanvas tables |
 | `oecd_dataframe_drop` | Drop a staged DataCanvas table or view once the analysis is done — opt-in via `OECD_DATAFRAME_DROP_ENABLED=true` |
 
@@ -50,7 +51,7 @@ Five discovery and data tools plus three DataCanvas tools for large query result
 
 | Resource | Description |
 |:---------|:------------|
-| `oecd://dataflow/{agency_id}/{flow_id}` | Metadata for the latest edition of a single OECD dataflow |
+| `oecd://dataflow/{agency_id}/{flow_id}` | Metadata for the latest edition of a single active or archived OECD dataflow |
 
 All resource data is also reachable via tools. Use `oecd_get_dataset_info` for the same content.
 
@@ -58,92 +59,83 @@ All resource data is also reachable via tools. Use `oecd_get_dataset_info` for t
 
 | Skill | Description |
 |:------|:------------|
-| [`oecd-guide`](./skills/oecd-guide/SKILL.md) | Building SDMX keys, confirming which series a dataflow carries, and reading results without mixing breakdowns, units, or country aggregates. Served over MCP at `skill://oecd-guide/SKILL.md` |
+| [`oecd-guide`](./skills/oecd-guide/SKILL.md) | Building SDMX keys, checking methodology notes, confirming series coverage, discovering topics and archives, and reading results without mixing breakdowns, units, or country aggregates. Served over MCP at `skill://oecd-guide/SKILL.md` |
 
 ## Capability reference
 
 ### `oecd_list_agencies` <sub>tool</sub>
 
-- No inputs; returns every agency ID (e.g. `OECD.SDD.NAD`) with its directorate name and dataflow count, sorted by count
-- Publishers outside OECD that ship dataflows through the same catalog (`ESTAT`, `IAEG-SDGs`) carry no directorate
-- If an OECD directorate lookup fails, `directorate_lookup_failed_for` names the affected agency IDs. Agency counts remain available.
+- No inputs; returns every active agency ID (e.g. `OECD.SDD.NAD`) with its directorate name and active dataflow count, sorted by count (`ESTAT` and `IAEG-SDGs` carry no directorate)
+- Retired archived dataflows are not counted here; search them with `oecd_search_datasets` using `include_archived: true` or `agency_id: "OECD"`
+- If an OECD directorate lookup fails, `directorate_lookup_failed_for` names the affected agency IDs while agency counts remain available
 
 ---
 
 ### `oecd_search_datasets` <sub>tool</sub>
 
-- Optional `query` and optional `agency_id`. Omit `query` (or leave it blank) to list every dataflow in catalog order — within `agency_id` when set (e.g. `{ "agency_id": "OECD.ELS.HD" }`). Passing a whole `flow_ref`, `{dsd_id}@{df_id}`, or `{df_id}` containing `_` (case-insensitive) returns exact ID matches in catalog order with `matched_in` omitted
-- When `query` is a keyword search, each token must start a word in a dataflow's name or description, ignoring case, accents, apostrophes, dashes, and NBSP (outer quotes are stripped, and an internal hyphen such as `house-prices` matches `-` or a space adjacently): a word starts after any character that is not a letter or digit, or at a lowercase-to-uppercase step (`markers` matches `RioMarkers`). A token that opens on such a character, like `&` or `-oecd`, matches anywhere it occurs, so `&` finds `R&D`. `tiva` finds `(TiVA)` but not `activation`, and `employment` does not reach a flow that only mentions unemployment
-- Search results rank in three tiers: name matches first (ordered by fewest uncovered name words, ties in catalog order), then tokens split across name and description, then description-only, in catalog order within each tier
-- `limit` defaults to 20 and takes any value up to 2,000; a larger one is served at 2,000 with a `notice`. `offset` pages the result list, and every response carries `total_matches`
-- Each result carries its `flow_ref` — the identifier every other tool takes — plus `matched_in` (`name`, `description`, or `both`) when a query ran (omitted when listing without a query)
+- Optional `query`, `agency_id`, `topic`, and `include_archived` (default `false`); `limit` defaults to 20 (cap 2,000, served at 2,000 with a `notice`) with `offset` pagination and `total_matches`. Passing `agency_id: "OECD"` searches OECD’s retired archive (`/archive/rest`) directly regardless of `include_archived`; archived rows carry `archived: true` and always rank after current dataflows
+- Omit `query` (or leave it blank) to list dataflows in catalog order within `agency_id` and/or `topic`; pass a full `flow_ref`, `{dsd_id}@{df_id}`, or `{df_id}` containing `_` (case-insensitive) for exact ID matches with `matched_in` omitted. Keyword queries match each token at word starts in folded names or descriptions (never topic names), ranked name-only (fewest uncovered words), split across name and description, then description-only, with `matched_in` (`name`, `description`, or `both`)
+- `topic` filters by `OECD:OECDCS1` dotted path or name (e.g. `HEA`, `HEA.HEA_STA`, `Health status`), recursively including descendant subtopics; each dataflow entry carries its assigned `topics` when available. Unknown topics fail `topic_not_found` listing all top-level topics; `no_match` carries per-word `word_matches` for multi-word queries and best-effort `archived_matches` when retired flows match under `include_archived: false`
 
 ---
 
 ### `oecd_get_dataset_info` <sub>tool</sub>
 
-- Takes a `flow_ref`. Returns the dataflow's `name`, full `description` with paragraphs, lists, tables, and methodology links, `EXT_RESOURCE` `resources` (`{ label, url }[]`), dimensions in key order, a `key_example`, and OECD's `default_selection` when published.
-- If a concept scheme lookup fails, `concept_lookup_failed_for` names the affected dimension IDs. Use the returned IDs and positions to build the key.
-- Set `version` to select a published edition, for example `"1.1"`. Omit it for the latest edition. The result identifies the resolved `version`, `data_last_updated`, and `published_versions` when available; if the editions or last-updated read fails or times out, a `notice` says so without blocking the structure.
-- Fails `invalid_flow_ref` for a string that is not a flow reference and `dataflow_not_found` for one OECD does not publish
+- Takes `flow_ref`, optional `version` (omitted = latest), and optional `key` (or `"all"`). Returns `name`, full Markdown `description`, `EXT_RESOURCE` `resources`, `related_dataflows`, dimensions in key order, `key_example`, `default_selection`, `data_last_updated`, `published_versions`, and `archived: true` for archived flows (with a non-updated notice)
+- Passing `key` fetches per-dimension `available_count`, `available_codes` (inlined up to 20 codes per dimension; dimensions above 20 direct callers to `oecd_get_dimension_values` with the same `key`), `time_range`, and `observation_count` in one extra structure request; a failed availability read degrades gracefully with a notice
+- Failed concept-name lookups report `concept_lookup_failed_for`; failed edition, last-updated, or related-dataflow reads add a `notice` without blocking the structure. Fails `invalid_flow_ref`, `invalid_key`, or `dataflow_not_found`
 
 ---
 
 ### `oecd_get_dimension_values` <sub>tool</sub>
 
-- Takes a `flow_ref` and `dimension_id` (case-insensitive); returns `codes` (`{ id, name, parent? }`) where hierarchical codelists carry each code's `parent` ID (rendered as a `Parent` column when any code on the page has one). `query` matches code or label ignoring case, accents, apostrophes, dashes, and NBSP, and resolves common country names (`South Korea`, `North Korea`, `Turkey`, `Czech Republic`, `UK`, `Great Britain`, `US`, `America`, `Holland`) with a notice
-- Optional `parent` filters to codes whose `parent` equals that code (exact match, e.g. `parent: "FRA"` for France's TL2 regions), applied after `available_only` / `key` and before substring `query`, `offset`, and `limit`
-- A shared codelist can include codes a flow has no data for. Set `available_only: true`, pass a `key`, or supply `start_period` or `end_period` to read OECD availability before filtering and paging. The result gives OECD's `time_range` and `observation_count`; a requested window is echoed separately as `query_start_period` and `query_end_period` when applied. A malformed period OECD cannot parse fails `invalid_period`; any other failed read falls back to the whole codelist with `available_only: false` and a notice.
-- Key and period validation follows `oecd_query_dataset`.
-- Optional `version` selects the edition used for the dimension, its codelist reference, and availability. If OECD no longer serves the referenced codelist revision, an explicit edition returns `codelist_not_found`.
-- Availability costs one structure request, sent alongside the codelist read, and no data download. A delegated dataflow's availability is read on the root its data lives on, the one its catalog entry points to. A cold call sends 3 requests without the flag (dataflow reference, concept scheme, codelist) and 4 with it, or 5 for a delegated dataflow whose datastructure `/public/rest` also holds, which adds the datastructure route; a repeat call is served from the structure cache with no request
-- `limit` (default 50) and `offset` page the matches, with the full match count when more remain; a `limit` above 10,000 is served at 10,000 with a `notice`
+- Takes `flow_ref`, `dimension_id` (case-insensitive), and optional `version`, `parent` (exact parent code filter for hierarchical codelists), `query`, `available_only` (default `false`), `key`, `start_period`, `end_period`, `limit` (default 50, cap 10,000), and `offset`. Returns `codes` (`{ id, name, parent? }`), `available_only`, and `archived: true` for archived flows
+- `query` matches code or label ignoring case, accents, apostrophes, dashes, and NBSP, treats hyphens and whitespace runs as equivalent on labels (`out of pocket` matches `Out-of-pocket`), resolves 38 common country-name aliases (`South Korea`, `Slovakia`, `Taiwan`, `Vietnam`, `Turkey`, `UK`, `US`, `Czech Republic`, `Holland`, `Ivory Coast`, etc.), and rewrites `Eurozone` / `Euro-zone` / `Euro zone` to `euro area` with a notice
+- Setting `available_only: true`, `key`, `start_period`, or `end_period` reads OECD availability before `parent`, `query`, and paging, returning `time_range`, `observation_count`, and echoed `query_start_period` / `query_end_period`. Malformed periods fail `invalid_period`; other availability failures fall back to the whole codelist (`available_only: false`) with a notice. An explicit `version` whose referenced codelist revision is missing fails `codelist_not_found`
+
+---
+
+### `oecd_get_methodology` <sub>tool</sub>
+
+- Takes `flow_ref`, optional `version`, optional `key` (in `oecd_query_dataset` grammar), optional `topic` (case-insensitive MSD attribute ID such as `STAT_CONC_DEF`, `QUALITY_ASSMNT`, `DATA_SOURCE`, `COMMENT`, `CONTACT`, `REC_USE_LIM`), `limit` (default 20, cap 200), and `offset`. Cached per dataflow so follow-up filters and pages send zero extra OECD requests
+- Returns `notes` (`{ topic, topic_name, applies_to, text }`) ordered broadest scope first (dataset-wide `{}` first, then fewest bound dimensions), `topics` (`{ id, name, count }`, computed after `key` filtering and before `topic` filtering), `total`, and `archived: true` for archived flows
+- Emits a `notice` when OECD publishes no reference metadata for the flow, `key` or `topic` matches nothing (listing available topic IDs), `limit` is clamped, the flow is archived, or notes remain beyond the page. Fails `invalid_flow_ref`, `dataflow_not_found`, or `invalid_key`
 
 ---
 
 ### `oecd_query_dataset` <sub>tool</sub>
 
-- `flow_ref` plus a dot-delimited `key` (`+` for multiple values, empty segments as wildcards), optional `start_period` / `end_period`, and optional `last_n_observations` for the latest N observations per series. OECD applies N before the period bounds. A value above 100,000 uses 100,000 and reports it in `query_last_n_observations` and the notice.
-- Key length is checked before the download. Extra trailing empty segments are trimmed. A key containing codes fails `invalid_key` if it has too few segments or extra non-empty segments. A dots-only key selects all series and reports a mismatch between its segment count and the dataflow's dimension count.
-- Blank period bounds are omitted. An impossible calendar date or a start after the end fails `invalid_period` before any upstream request.
-- Optional `version` selects a dataflow edition. Use the same value when inspecting its metadata, checking availability, and querying observations. A missing edition fails `dataflow_not_found` and names alternatives when OECD's edition catalog is available.
-- One row per observation, sorted by dimension code in key order and then by `TIME_PERIOD`. A row carries `value` (pre-multiplied by `value_scale`), `value_text` when the observation is a string (verbatim, never scaled by `UNIT_MULT` or hoisted), and each component that varies across the result; a coded component appears twice, as its label and as `<ID>_code`
-- Components holding one value across the whole result come back once, in `constant_columns` (`{ code, label }` per component; `{}` when nothing is constant), and leave the rows. Attributes are read at dataset, dimension-group, and observation level, and `UNIT_MULT` scales numeric values from whichever level carries it
-- A query that matches nothing fails `no_results`, naming the pinned code that has no data, a code matching only by letter case, a period outside the key's range, or `last_n_observations` applied before `end_period`. Producing that costs one availability request once the dataflow's datastructure and concept scheme are cached, and no data download; if the read fails or takes longer than 10 seconds, the plain message stands
-- A successful result's notice names requested dimension codes missing from the full result, including when only the first rows are shown. Known delegated data roots from key validation are used for the download.
-- `download_limit` can mean the hourly download quota or an oversized request. Wait for the quota to clear or narrow an oversized key or period. If OECD sends `Retry-After`, the error carries its value as `retryAfter`.
-- Large results (>100,000 characters inline) spill to DataCanvas, and `stage: true` stages smaller results on request, returning `canvas_id`, `table_name`, a preview head of at most 25 rows, and `truncated: true` when rows are omitted; with DataCanvas off (`CANVAS_PROVIDER_TYPE=none`), every observation comes back in both `structuredContent.rows` and `content[]` (with a notice when `stage: true` was requested)
-- A staged result includes a `notice` naming the canvas and table: inspect columns with `oecd_dataframe_describe`, then use `oecd_dataframe_query` for SQL over the full result. The staged table holds every column, constants, `value_text` (when present), and `_code` columns included (omitting the server's constant `source` column only when the dataflow publishes its own `SOURCE` component), so SQL can filter on codes. Fitting results without `stage: true` allocate no new canvas; an explicit `canvas_id` is checked before the download, so a stale one fails as `canvas_not_found` without spending an OECD request.
-- Observation and SQL text output use a JSON block when empty strings appear alongside nulls or absent values.
+- Takes `flow_ref`, dot-delimited `key` (`+` for OR, empty segments as wildcards; extra trailing empty segments trimmed), optional `version`, `start_period` / `end_period` (validated before fetching), `last_n_observations` (cap 100,000; applied by OECD before period bounds), `canvas_id`, and `stage` (default `false`)
+- Returns decoded rows sorted by dimension code then `TIME_PERIOD`, with `value` pre-multiplied by `value_scale`, string observations verbatim in `value_text`, `<ID>_code` beside each coded label, single-value components hoisted into `constant_columns`, `archived: true` on archived flows (including wildcard `all` keys), and a notice naming any requested dimension codes missing from the full result (matched case-insensitively)
+- Large results (>100,000 characters inline) spill to DataCanvas (and `stage: true` stages any size), returning `canvas_id`, `table_name`, up to 25 preview rows, and `truncated: true` when rows are omitted; with `CANVAS_PROVIDER_TYPE=none`, every row comes back inline. Fails `invalid_flow_ref`, `no_results` (with availability diagnosis), `invalid_key`, `invalid_period`, `dataflow_not_found`, `download_limit` (carrying `retryAfter` when sent), or `canvas_not_found` (checked before download)
 
 ---
 
 ### `oecd_dataframe_describe` <sub>tool</sub>
 
-- Takes the `canvas_id` `oecd_query_dataset` returned; lists each staged table and view with its row count and column names and types
+- Takes the `canvas_id` returned by `oecd_query_dataset`; lists each staged table and view with its `kind`, `row_count`, column names and DuckDB types, and `query` provenance (`flow_ref`, `version`, `key`, `start_period`, `end_period`, `last_n_observations`) for tables staged by `oecd_query_dataset`
+- Fails `canvas_disabled` when `CANVAS_PROVIDER_TYPE=none` or `canvas_not_found` when the canvas expired or does not exist
 
 ---
 
 ### `oecd_dataframe_query` <sub>tool</sub>
 
-- `canvas_id` plus one read-only SQL `SELECT`; writes, DDL, and system-catalog access are rejected
-- `limit` (default 100) returns up to 1,000 rows per call; a larger `limit` is served at 1,000 with a notice
-- `truncated: true` marks a result with more rows than it returned, and its `notice` names how to reach the rest; `row_count` counts the rows returned
-- A query still running after 30 seconds is stopped with `query_timeout`
+- `canvas_id` plus one read-only SQL `SELECT`; writes, DDL, file-reading functions, and system-catalog access are rejected (`invalid_sql` or `sql_execution_error`)
+- `limit` (default 100, cap 1,000) returns up to 1,000 rows per call; `truncated: true` marks larger results with paging guidance in `notice`, `row_count` counts returned rows, and queries running past 30 seconds fail `query_timeout`
 
 ---
 
 ### `oecd_dataframe_drop` <sub>tool</sub>
 
-- `canvas_id` plus a `table_name` as `oecd_dataframe_describe` lists it; returns the dropped object's `kind` and the `remaining_tables`
-- Opt-in: listed but not callable unless `OECD_DATAFRAME_DROP_ENABLED=true`
+- `canvas_id` plus a `table_name` as `oecd_dataframe_describe` lists it; returns the dropped object's `kind` and `remaining_tables`
+- Opt-in: registered disabled unless `OECD_DATAFRAME_DROP_ENABLED=true`; fails `canvas_disabled`, `canvas_not_found`, or `table_not_found`
 
 ---
 
 ### `oecd://dataflow/{agency_id}/{flow_id}` <sub>resource</sub>
 
-- Latest dataflow metadata as `application/json`, including the resolved `version`, `data_last_updated`, `default_selection`, full description, source links, dimensions, any failed concept lookup IDs, and an optional `notice` if the last-updated read failed
-- `{flow_id}` is `{dsd_id}@{df_id}` with `@` encoded as `%40` (e.g. `oecd://dataflow/OECD.SDD.NAD/DSD_NAAG%40DF_NAAG_I`), or the bare `{df_id}`
+- Latest dataflow metadata as `application/json`: `flow_ref`, `archived` (when archived), `version`, `data_last_updated`, `name`, full Markdown `description`, `dimensions`, `time_dimension`, `key_example`, `default_selection`, `resources`, `related_dataflows`, `concept_lookup_failed_for`, and optional `notice`
+- `{flow_id}` is `{dsd_id}@{df_id}` with `@` percent-encoded as `%40` (e.g. `oecd://dataflow/OECD.SDD.NAD/DSD_NAAG%40DF_NAAG_I`), or a bare `{df_id}` including archived flows under `OECD` (e.g. `oecd://dataflow/OECD/DF_EO83_OUTLOOK83`)
 
 ## Features
 
@@ -151,17 +143,17 @@ Built on [`@cyanheads/mcp-ts-core`](https://github.com/cyanheads/mcp-ts-core): s
 
 OECD-specific:
 
-- Keyless access — no API key required; OECD SDMX 2.1 REST API is fully public
-- Covers 1,500+ dataflows across 20+ OECD statistical departments (national accounts, employment, inflation, trade, education, health, environment, taxation, inequality)
-- Delegated dataflows and codelist revisions resolved end to end — a dataflow OECD catalogues on one service root but defines on another follows the catalog's own link for structure, codes, and observations, and codes come from the revision the datastructure names rather than the endpoint's current latest
-- Structure responses (the dataflow catalog, datastructures, codelists, concept schemes, availability) are cached in process for the lifetime OECD grants each, bounded at 64 MiB, so repeating a lookup inside that window sends no OECD request. The bound and lifetime are not configurable; observations are never cached
-- `AllDimensions` observation mode — one-pass SDMX-JSON decoding into flat row objects, no nested series key reconstruction
-- `oecd_query_dataset` materializes large observation sets (multi-country time-series) on a DuckDB DataCanvas for in-conversation SQL analytics; the `oecd_dataframe_*` tools work on it; DataCanvas is on by default and `CANVAS_PROVIDER_TYPE=none` disables it
+- Keyless access — no API key required; OECD SDMX 2.1/v2 REST APIs are fully public
+- Covers 1,500+ active dataflows across 50+ publishing agencies (`OECD:OECDCS1` topic filtering included) plus OECD’s retired archive (`/archive/rest`)
+- Delegated dataflows, archive routes, and codelist revisions resolved end to end — catalog pointers follow the owning service root for structure, codes, availability, reference metadata, and observations, and codes come from the revision the datastructure names
+- Structure responses (dataflow catalogs, topics, datastructures, codelists, concept schemes, availability, reference metadata) are cached in process for the lifetime OECD grants each, bounded at 64 MiB; observations are never cached
+- `AllDimensions` observation mode — one-pass SDMX-JSON decoding into flat row objects with `UNIT_MULT` scaling, `value_text` preservation, and `constant_columns` hoisting
+- `oecd_query_dataset` materializes large observation sets (or any result with `stage: true`) on a DuckDB DataCanvas for in-conversation SQL analytics with query provenance in `oecd_dataframe_describe`; DataCanvas is on by default (`CANVAS_PROVIDER_TYPE=none` disables it)
 
 Agent-friendly output:
 
-- Workflow-aware tool surface — `flow_ref` from search flows directly into info, values, and query tools without reconstruction
-- Spill signaling — `truncated: true` + `canvas_id` tells the agent to switch to SQL instead of parsing a truncated inline list
+- Workflow-aware tool surface — `flow_ref` from search flows directly into info, values, methodology, and query tools without reconstruction
+- Spill signaling — `truncated: true` + `canvas_id` + `table_name` tells the agent to switch to SQL instead of parsing a truncated inline list, while `oecd_dataframe_describe` echoes the query provenance for each staged table
 - Full SDMX decoding server-side — agents see `{ REF_AREA: "United States", REF_AREA_code: "USA", MEASURE: "Gross domestic product", MEASURE_code: "B1GQ", value: 26054614000000, value_scale: 1000000000 }`, with components that never vary hoisted into `constant_columns`, not raw index arrays
 
 ## Getting started
@@ -201,9 +193,9 @@ All configuration is validated at startup via Zod schemas in `src/config/server-
 |:---------|:------------|:--------|
 | `OECD_BASE_URL` | OECD SDMX REST API base URL. Must be an https origin that answers directly — no redirect is followed, so a plaintext `http://` origin fails instead of being upgraded to https. | `https://sdmx.oecd.org/public/rest` |
 | `OECD_TIMEOUT_MS` | Per-request timeout in milliseconds. Each tool or resource call also spends one upstream budget of max(50 s, this value) across all its requests and retries, so a value past 50 s needs a client that waits that long for a result. | `30000` |
-| `OECD_CLAMP_LIMITS` | Serve count inputs at their cap and report the reduction. Caps are 2,000 search results, 10,000 dimension codes, 1,000 SQL rows, and 100,000 latest observations per series. `false` rejects larger inputs and advertises the cap as the schema `maximum`. | `true` |
+| `OECD_CLAMP_LIMITS` | Serve count inputs at their cap and report the reduction. Caps are 2,000 search results, 10,000 dimension codes, 200 methodology notes, 1,000 SQL rows, and 100,000 latest observations per series. `false` rejects larger inputs and advertises the cap as the schema `maximum`. | `true` |
 | `CANVAS_PROVIDER_TYPE` | Canvas engine. With `duckdb`, a large `oecd_query_dataset` result spills to a queryable table with a short preview head (≤25 rows); with `none`, every row comes back inline in both `structuredContent` and `content[]`. | `duckdb` |
-| `OECD_DATAFRAME_DROP_ENABLED` | Set to `true` to register `oecd_dataframe_drop`. Off, the tool is listed as disabled and clients cannot call it. | `false` |
+| `OECD_DATAFRAME_DROP_ENABLED` | Set to `true` to register `oecd_dataframe_drop`. Off, the tool is hidden from `tools/list` (listed as disabled on the HTTP landing page) and clients cannot call it. | `false` |
 | `MCP_TRANSPORT_TYPE` | Transport: `stdio` or `http`. | `stdio` |
 | `MCP_HTTP_PORT` | Port for HTTP server. | `3010` |
 | `MCP_SESSION_MODE` | HTTP session posture: `stateful`, `stateless`, or `auto`. The server declares `stateless` in source — it keeps no per-session state, and a DataCanvas handle is keyed by `canvas_id` — so set this only to override that. | `stateless` |
@@ -226,7 +218,7 @@ When on, the server sends a summary to `https://telemetry.cyanheads.com/v1/repor
 
 ### Local development
 
-Requires [Bun v1.4.4](https://bun.sh/) or higher (or Node.js v24+).
+Requires [Bun v1.5.0](https://bun.sh/) or higher (or Node.js v24+).
 
 - **Clone and install:**
 
@@ -270,13 +262,13 @@ The image defaults to HTTP transport, stateless session mode, and logs to `/var/
 |:----------|:--------|
 | `src/index.ts` | `createApp()` entry point — registers tools/resources and initializes services. |
 | `src/config/` | Server-specific environment variable parsing and validation with Zod. |
-| `src/mcp-server/tools/definitions/` | Tool definitions (`*.tool.ts`) — eight tools for OECD data discovery, retrieval, and DataCanvas analysis. |
+| `src/mcp-server/tools/definitions/` | Tool definitions (`*.tool.ts`) — nine tools for OECD discovery, methodology, retrieval, and DataCanvas analysis. |
 | `src/mcp-server/resources/definitions/` | Resource definitions (`*.resource.ts`) — the `oecd://dataflow` resource. |
-| `src/services/oecd-http/` | Shared OECD fetch boundary — timeout and retry-classification corrections used by both services below, the response-body reader both share, the per-call upstream budget, the origin check every delegated service root passes before it is addressed, the refusal of any redirect off the configured host, and the classification that gives an upstream refusal the same declared reason on every tool and resource. |
-| `src/services/oecd-structure/` | OECD SDMX structure service — dataflows, data structures, codelists, availability — and the in-process cache in front of its reads. |
+| `src/services/oecd-http/` | Shared OECD fetch boundary — timeout and retry-classification corrections, body reading, per-call upstream budget, delegated origin check and archive root derivation, redirect refusal, and shared upstream error classification. |
+| `src/services/oecd-structure/` | OECD SDMX structure service — dataflows, topics, datastructures, codelists, availability, reference metadata (`methodology.ts`), and the in-process `ResponseCache`. |
 | `src/services/oecd-data/` | OECD SDMX data service — observations and SDMX-JSON decoding. |
-| `src/services/canvas-accessor/` | DataCanvas accessor — registers and exposes the framework canvas instance to tools. |
-| `src/utils/` | Shared helpers — table formatting, `limit` clamping, word-start text matching. |
+| `src/services/canvas-accessor/` | DataCanvas accessor — registers the framework canvas instance and tracks bounded tenant-scoped staged-table query provenance. |
+| `src/utils/` | Shared helpers — inline code-span rendering, table and description formatting, `limit` clamping, Unicode folding, and word-start text matching. |
 | `skills/` | Published agent skill (`oecd-guide`), served over MCP and shipped in the npm package and Docker image. |
 | `tests/` | Unit and integration tests mirroring `src/`. |
 
