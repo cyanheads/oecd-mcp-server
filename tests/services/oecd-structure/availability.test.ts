@@ -15,13 +15,18 @@ import { isBudgetExpiry, UpstreamBudget } from '@/services/oecd-http/upstream-bu
 import {
   type AvailabilityOutcome,
   availabilityKey,
+  codesWithData,
   describeFindings,
   diagnoseKey,
+  findingCodes,
   normalizeDimensionKey,
   type OecdAvailability,
   parseAvailability,
+  parseAvailabilityWithCodelists,
   periodOutside,
   readAvailability,
+  readAvailabilityWithCodelists,
+  resolveDimensionAvailableCodes,
   validatePeriodBounds,
 } from '@/services/oecd-structure/availability.js';
 import { initStructureService } from '@/services/oecd-structure/oecd-structure-service.js';
@@ -580,6 +585,24 @@ describe('diagnoseKey and describeFindings', () => {
 
   it('describes no findings as no clauses', () => {
     expect(describeFindings([])).toEqual([]);
+    expect(findingCodes([])).toEqual([]);
+  });
+
+  it('collects distinct raw dimension and code identifiers in findingCodes while keeping describeFindings raw (#91)', () => {
+    const findings = diagnoseKey(
+      availability({ FREQ: ['_T', 'Q'], _SEX: ['_T'] }),
+      [
+        { id: 'FREQ', name: 'Frequency', position: 0 },
+        { id: '_SEX', name: 'Sex', position: 1 },
+      ],
+      '_t+W._t',
+    );
+    expect(describeFindings(findings)).toEqual([
+      'FREQ "_t" matches "_T" only by case, and codes are case-sensitive',
+      'FREQ "W" has no data given the other segments',
+      '_SEX "_t" matches "_T" only by case, and codes are case-sensitive',
+    ]);
+    expect(findingCodes(findings)).toEqual(['FREQ', '_t', '_T', 'W', '_SEX']);
   });
 });
 
@@ -1105,5 +1128,365 @@ describe('readAvailability', () => {
       expect(second).toEqual(first);
       expect(http.requests.map((r) => r.url)).toEqual([DELEGATED_READ]);
     });
+  });
+});
+
+// ── Codelist-aware availability (#96) ─────────────────────────────────────────
+
+describe('codesWithData, parseAvailabilityWithCodelists, and resolveDimensionAvailableCodes (#96)', () => {
+  it('filters codelist to available codes in codelist order, appends unlisted codes as { id, name: id }, and deduplicates', () => {
+    const codelist = [
+      { id: 'HCNOTPUB', name: 'Functions (supplementary)' },
+      { id: '_T', name: 'Total' },
+      { id: 'HC1', name: 'Curative care' },
+      { id: 'HC11', name: 'Inpatient curative care' },
+    ];
+    expect(codesWithData(codelist, ['HC11', '_T', 'UNLISTED', '_T', 'UNLISTED'])).toEqual([
+      { id: '_T', name: 'Total' },
+      { id: 'HC11', name: 'Inpatient curative care' },
+      { id: 'UNLISTED', name: 'UNLISTED' },
+    ]);
+    expect(codesWithData(codelist, [])).toEqual([]);
+    expect(codesWithData([], ['FREE_1'])).toEqual([{ id: 'FREE_1', name: 'FREE_1' }]);
+  });
+
+  it('matches attached codelists by codelistRef (not index), prefers codelistVersion, handles missing codes arrays, and strips parent-only codes', () => {
+    const payload = {
+      data: {
+        contentConstraints: [
+          {
+            annotations: [{ id: 'obs_count', title: '42', type: 'sdmx_metrics' }],
+            constraintAttachment: {
+              dataflows: [
+                'urn:sdmx:org.sdmx.infomodel.datastructure.Dataflow=OECD.STI.PIE:DSD_TIVA_MAINLV@DF_MAINLV(1.3)',
+              ],
+            },
+            cubeRegions: [
+              {
+                isIncluded: true,
+                keyValues: [
+                  { id: 'REF_AREA', values: ['USA', 'EXTRA'] },
+                  { id: 'COUNTERPART_AREA', values: ['AUS', 'WLD'] },
+                  { id: 'UNCODED', values: ['DYN_1'] },
+                ],
+              },
+            ],
+          },
+        ],
+        codelists: [
+          // Two revisions of OECD,CL_AREA — must prefer the dimension's codelistVersion
+          {
+            agencyID: 'OECD',
+            id: 'CL_AREA',
+            version: '1.1',
+            codes: [
+              { id: 'AUS', name: 'Australia (old)' },
+              { id: 'USA', name: 'United States (old)' },
+              { id: 'WXOECD', name: 'Non-OECD economies' },
+            ],
+          },
+          {
+            agencyID: 'OECD',
+            id: 'CL_AREA',
+            version: '1.13',
+            codes: [
+              { id: 'AUS', name: '', names: { en: 'Australia' } },
+              { id: 'USA', name: 'United States' },
+              { id: 'WLD', name: 'World' },
+              { id: 'WXOECD', name: 'Non-OECD economies' },
+            ],
+          },
+          // Zero-observation shape: attached codelist with `codes` omitted
+          {
+            agencyID: 'SDMX',
+            id: 'CL_FREQ',
+            version: '2.1',
+          },
+        ],
+      },
+    };
+
+    const parsed = parseAvailabilityWithCodelists(
+      payload,
+      'OECD.STI.PIE,DSD_TIVA_MAINLV@DF_MAINLV',
+    );
+    expect(parsed.observationCount).toBe(42);
+    expect(parsed.codelists.get('SDMX,CL_FREQ')?.[0]?.codes).toEqual([]);
+
+    // Both REF_AREA and COUNTERPART_AREA share OECD,CL_AREA (v1.13), stripping WXOECD
+    expect(
+      resolveDimensionAvailableCodes(parsed, {
+        id: 'REF_AREA',
+        codelistRef: 'OECD,CL_AREA',
+        codelistVersion: '1.13',
+      }),
+    ).toEqual([
+      { id: 'USA', name: 'United States' },
+      { id: 'EXTRA', name: 'EXTRA' },
+    ]);
+    expect(
+      resolveDimensionAvailableCodes(parsed, {
+        id: 'COUNTERPART_AREA',
+        codelistRef: 'OECD,CL_AREA',
+        codelistVersion: '1.13',
+      }),
+    ).toEqual([
+      { id: 'AUS', name: 'Australia' },
+      { id: 'WLD', name: 'World' },
+    ]);
+    // Dimension pinned to older 1.1 revision resolves against the 1.1 entry
+    expect(
+      resolveDimensionAvailableCodes(parsed, {
+        id: 'REF_AREA',
+        codelistRef: 'OECD,CL_AREA',
+        codelistVersion: '1.1',
+      }),
+    ).toEqual([
+      { id: 'USA', name: 'United States (old)' },
+      { id: 'EXTRA', name: 'EXTRA' },
+    ]);
+    // Dimension with unknown version falls back to first revision
+    expect(
+      resolveDimensionAvailableCodes(parsed, {
+        id: 'REF_AREA',
+        codelistRef: 'OECD,CL_AREA',
+        codelistVersion: '9.9',
+      }),
+    ).toEqual([
+      { id: 'USA', name: 'United States (old)' },
+      { id: 'EXTRA', name: 'EXTRA' },
+    ]);
+    // Uncoded dimension falls back to { id, name: id }
+    expect(resolveDimensionAvailableCodes(parsed, { id: 'UNCODED' })).toEqual([
+      { id: 'DYN_1', name: 'DYN_1' },
+    ]);
+    // Dimension absent from cubeRegions returns []
+    expect(
+      resolveDimensionAvailableCodes(parsed, { id: 'FREQ', codelistRef: 'SDMX,CL_FREQ' }),
+    ).toEqual([]);
+  });
+
+  it('rejects malformed codelists shapes with TypeError and tolerates omitted data.codelists', () => {
+    expect(parseAvailabilityWithCodelists(G1).codelists.size).toBe(0);
+    expect(() =>
+      parseAvailabilityWithCodelists({
+        data: { ...(G1 as { data: Record<string, unknown> }).data, codelists: 'bad' },
+      }),
+    ).toThrow(TypeError);
+    expect(() =>
+      parseAvailabilityWithCodelists({
+        data: {
+          ...(G1 as { data: Record<string, unknown> }).data,
+          codelists: [{ agencyID: 'OECD', id: 'CL_AREA', codes: 'bad' }],
+        },
+      }),
+    ).toThrow(TypeError);
+  });
+});
+
+describe('readAvailabilityWithCodelists (#96)', () => {
+  const config = getServerConfig();
+  const configured = { baseUrl: config.baseUrl, timeoutMs: config.timeoutMs };
+  let fake: ScriptedFetch | undefined;
+
+  function serve(answer: (url: string, index: number) => ScriptedAnswer): ScriptedFetch {
+    fake = installScriptedFetch(answer);
+    return fake;
+  }
+
+  beforeEach(() => {
+    config.baseUrl = ROOT;
+    config.timeoutMs = 5000;
+    initStructureService();
+  });
+
+  afterEach(() => {
+    vi.useRealTimers();
+    vi.unstubAllGlobals();
+    Object.assign(config, configured);
+    initStructureService();
+    const installed = fake;
+    fake = undefined;
+    installed?.restore();
+  });
+
+  it('fetches ?mode=available&references=codelist with optional version, caches independently from ?mode=available, and checks edition mismatch', async () => {
+    const withCl = {
+      data: {
+        ...(G1 as { data: Record<string, unknown> }).data,
+        codelists: [
+          { agencyID: 'OECD', id: 'CL_FREQ', version: '2.1', codes: [{ id: 'A', name: 'Annual' }] },
+        ],
+      },
+    };
+    const http = serve(() => cacheable(withCl));
+
+    // Read plain availability and codelist-aware availability on the same key — distinct cache entries
+    const plain = await readAvailability(
+      new UpstreamBudget(),
+      { ...QNA_DSD, version: '1.1' },
+      'all',
+    );
+    const codelistFirst = await readAvailabilityWithCodelists(
+      new UpstreamBudget(),
+      { ...QNA_DSD, version: '1.1' },
+      'all',
+      ROOT,
+      '1.1',
+    );
+    const codelistSecond = await readAvailabilityWithCodelists(
+      new UpstreamBudget(),
+      { ...QNA_DSD, version: '1.1' },
+      'all',
+      ROOT,
+      '1.1',
+    );
+
+    expect(plain.kind).toBe('read');
+    expect(codelistFirst.kind).toBe('read');
+    expect(codelistSecond).toEqual(codelistFirst);
+    expect(http.requests.map((r) => r.url)).toEqual([
+      `${QNA_AVAILABILITY}/all/all/all?mode=available`,
+      `${QNA_AVAILABILITY},1.1/all/all/all?mode=available&references=codelist`,
+    ]);
+
+    // Edition mismatch degrades cleanly
+    const mismatch = await readAvailabilityWithCodelists(
+      new UpstreamBudget(),
+      { ...QNA_DSD, version: '1.0' },
+      'all',
+      ROOT,
+      '1.1',
+    );
+    expect(mismatch.kind).toBe('read'); // explicit version 1.1 matches attachment 1.1
+    const wrongEdition = await readAvailabilityWithCodelists(
+      new UpstreamBudget(),
+      { ...QNA_DSD, version: '2.0' },
+      'all',
+      ROOT,
+      '2.0',
+    );
+    expect(wrongEdition).toEqual({
+      kind: 'failed',
+      failure: 'OECD returned availability for edition 1.1 instead of 2.0',
+    });
+  });
+
+  it('degrades HTTP/parse failures and propagates budget expiry and caller abort', async () => {
+    vi.useFakeTimers({ now: 0 });
+    const http = serve((url) =>
+      url.includes('/bad/') ? { body: '<html>error</html>', kind: 'answer', status: 200 } : STALL,
+    );
+
+    const unreadable = await readAvailabilityWithCodelists(new UpstreamBudget(), QNA_DSD, 'bad');
+    expect(unreadable).toEqual({
+      kind: 'failed',
+      failure: 'OECD answered with a body this server could not read',
+    });
+
+    // Budget expiry propagates
+    const budget = new UpstreamBudget();
+    vi.setSystemTime(47_000);
+    const expiring = observe(readAvailabilityWithCodelists(budget, QNA_DSD, 'stall-budget'));
+    await runUntil(expiring, 50_000);
+    const expiryErr = await rejectionOf(expiring);
+    expect(expiryErr).toMatchObject({ code: JsonRpcErrorCode.Timeout });
+    expect(isBudgetExpiry(expiryErr)).toBe(true);
+
+    // Caller abort propagates
+    const caller = new AbortController();
+    queueMicrotask(() => caller.abort());
+    const aborted = observe(
+      readAvailabilityWithCodelists(new UpstreamBudget(caller.signal), QNA_DSD, 'stall-abort'),
+    );
+    await vi.advanceTimersByTimeAsync(10);
+    expect(await rejectionOf(aborted)).toMatchObject({ code: JsonRpcErrorCode.RequestCancelled });
+    expect(http.requests.length).toBeGreaterThanOrEqual(2);
+  });
+
+  it('canonicalizes lowercase archived agency "oecd" in availability URLs when canonicalFlowRef is absent', async () => {
+    const archiveRoot = 'https://sdmx.oecd.org/archive/rest';
+    const http = serve(() => cacheable(G1));
+    const archivedDsd = { dataRoot: archiveRoot, flowRef: 'oecd,DF_EO83_OUTLOOK83' };
+
+    const plain = await readAvailability(new UpstreamBudget(), archivedDsd, 'all');
+    const withCodelists = await readAvailabilityWithCodelists(
+      new UpstreamBudget(),
+      archivedDsd,
+      'all',
+    );
+    expect(plain.kind).toBe('read');
+    expect(withCodelists.kind).toBe('read');
+    expect(http.requests.map((r) => r.url)).toEqual([
+      `${archiveRoot}/availableconstraint/OECD,DF_EO83_OUTLOOK83/all/all/all?mode=available`,
+      `${archiveRoot}/availableconstraint/OECD,DF_EO83_OUTLOOK83/all/all/all?mode=available&references=codelist`,
+    ]);
+  });
+
+  it('reuses a warm ?mode=available&references=codelist entry in readAvailability when no period bounds are set', async () => {
+    const http = serve(() => cacheable(G1));
+
+    const withCodelists = await readAvailabilityWithCodelists(
+      new UpstreamBudget(),
+      { ...QNA_DSD, version: '1.1' },
+      'all',
+      ROOT,
+      '1.1',
+    );
+    expect(withCodelists.kind).toBe('read');
+    expect(http.requests).toHaveLength(1);
+
+    // Unbounded follow-up hits the warm codelist-aware entry with 0 extra requests
+    const reused = await readAvailability(
+      new UpstreamBudget(),
+      { ...QNA_DSD, version: '1.1' },
+      'all',
+      ROOT,
+      undefined,
+      '1.1',
+    );
+    expect(reused.kind).toBe('read');
+    expect(http.requests).toHaveLength(1);
+    if (reused.kind === 'read' && withCodelists.kind === 'read') {
+      expect(reused.availability.codes).toEqual(withCodelists.availability.codes);
+      expect(reused.availability.observationCount).toBe(
+        withCodelists.availability.observationCount,
+      );
+      expect(reused.availability.timeRange).toEqual(withCodelists.availability.timeRange);
+      expect(reused.availability).not.toHaveProperty('codelists');
+    }
+
+    // Edition mismatch on a warm peeked unversioned entry degrades cleanly with 0 extra requests
+    const unversionedCl = await readAvailabilityWithCodelists(
+      new UpstreamBudget(),
+      { ...QNA_DSD, version: '1.1' },
+      'all',
+      ROOT,
+    );
+    expect(unversionedCl.kind).toBe('read');
+    expect(http.requests).toHaveLength(2);
+    const badEdition = await readAvailability(
+      new UpstreamBudget(),
+      { ...QNA_DSD, version: '2.0' },
+      'all',
+      ROOT,
+    );
+    expect(badEdition).toEqual({
+      kind: 'failed',
+      failure: 'OECD returned availability for edition 1.1 instead of 2.0',
+    });
+    expect(http.requests).toHaveLength(2); // 0 extra requests — caught on peeked cache entry
+
+    // Period-bounded call always fetches its bounded URL
+    const bounded = await readAvailability(
+      new UpstreamBudget(),
+      { ...QNA_DSD, version: '1.1' },
+      'all',
+      ROOT,
+      { endPeriod: undefined, startPeriod: '2020' },
+      '1.1',
+    );
+    expect(bounded.kind).toBe('read');
+    expect(http.requests).toHaveLength(3);
   });
 });

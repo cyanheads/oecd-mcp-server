@@ -17,6 +17,8 @@ import {
   versionFromDataflowUrn,
 } from '@/services/oecd-structure/dataflow-version.js';
 import {
+  buildTopicsIndex,
+  compareSdmxVersion,
   directorateCode,
   fetchExternalServiceRoot,
   getStructureService,
@@ -4102,6 +4104,1209 @@ describe('OecdStructureService defaultSelection and canonicalFlowRef', () => {
 
     const mismatched = await svc.fetchDataStructure(budget(), 'oecd.sdd.tps,dsd_other@df_other');
     expect(mismatched.canonicalFlowRef).toBeUndefined();
+  });
+});
+
+// ── StructureRead extensions (accept, allowNoContent) & peekCachedDataflows ──
+
+describe('OecdStructureService StructureRead extensions and peekCachedDataflows', () => {
+  const http = createFetchMock();
+  const BASE = 'https://fake.oecd.test';
+
+  beforeEach(() => {
+    http.reset();
+    http.install();
+    process.env.OECD_BASE_URL = BASE;
+    process.env.OECD_TIMEOUT_MS = '5000';
+  });
+
+  afterEach(() => {
+    http.restore();
+  });
+
+  it('sends custom accept header and isolates ResponseCache entries by accept + url', async () => {
+    const customAccept = 'application/vnd.sdmx.structure+json;version=2.0';
+    const targetUrl = `${BASE}/dataflow/OECD.SDD.NAD/DSD_NAAG@DF_NAAG_I`;
+    http.route({
+      match: targetUrl,
+      respond: (request) => {
+        const accept = request.headers.get('accept');
+        return cacheableJson({ seenAccept: accept });
+      },
+    });
+
+    const svc = new OecdStructureService(BASE);
+    const defaultRes = await svc.readStructure(budget(), {
+      attempts: 'once',
+      decode: (payload) => payload as { seenAccept: string },
+      failureMessage: 'Failed default read',
+      url: targetUrl,
+    });
+    const customRes = await svc.readStructure(budget(), {
+      accept: customAccept,
+      attempts: 'once',
+      decode: (payload) => payload as { seenAccept: string },
+      failureMessage: 'Failed custom read',
+      url: targetUrl,
+    });
+    const defaultAgain = await svc.readStructure(budget(), {
+      attempts: 'once',
+      decode: (payload) => payload as { seenAccept: string },
+      failureMessage: 'Failed default cached read',
+      url: targetUrl,
+    });
+    const customAgain = await svc.readStructure(budget(), {
+      accept: customAccept,
+      attempts: 'once',
+      decode: (payload) => payload as { seenAccept: string },
+      failureMessage: 'Failed custom cached read',
+      url: targetUrl,
+    });
+
+    expect(defaultRes.seenAccept).toBe('application/vnd.sdmx.structure+json;version=1.0');
+    expect(customRes.seenAccept).toBe(customAccept);
+    expect(defaultAgain).toEqual(defaultRes);
+    expect(customAgain).toEqual(customRes);
+    expect(http.calls).toHaveLength(2);
+  });
+
+  it('invokes decode(undefined) and caches 204 responses only when allowNoContent is true', async () => {
+    const url = `${BASE}/metadata/structure/OECD.SDD.NAD/MSD_TEST`;
+    http.route({
+      match: url,
+      respond: () =>
+        new Response(null, {
+          status: 204,
+          headers: { 'cache-control': 'public,max-age=7200' },
+        }),
+    });
+
+    const svc = new OecdStructureService(BASE);
+    const decodeSpy = vi.fn((payload: unknown) => (payload === undefined ? 'empty-204' : 'body'));
+
+    const first = await svc.readStructure(budget(), {
+      allowNoContent: true,
+      attempts: 'once',
+      decode: decodeSpy,
+      failureMessage: 'Failed 204 read',
+      url,
+    });
+    const second = await svc.readStructure(budget(), {
+      allowNoContent: true,
+      attempts: 'once',
+      decode: decodeSpy,
+      failureMessage: 'Failed 204 cached read',
+      url,
+    });
+
+    expect(first).toBe('empty-204');
+    expect(second).toBe('empty-204');
+    expect(decodeSpy).toHaveBeenCalledTimes(1);
+    expect(decodeSpy).toHaveBeenCalledWith(undefined);
+    expect(http.calls).toHaveLength(1);
+
+    // Without allowNoContent, a 204 response still fails as SerializationError (empty non-JSON body).
+    const strictSvc = new OecdStructureService(BASE);
+    await expect(
+      strictSvc.readStructure(budget(), {
+        attempts: 'once',
+        decode: (payload) => payload,
+        failureMessage: 'Failed strict read',
+        url,
+      }),
+    ).rejects.toMatchObject({ code: JsonRpcErrorCode.SerializationError });
+  });
+
+  it('peeks warm cached dataflows for all agencies or one agency without issuing requests', async () => {
+    const agencyUrl = `${BASE}/dataflow/OECD.SDD.NAD`;
+    http.route(
+      {
+        match: agencyUrl,
+        respond: () =>
+          cacheableJson({
+            data: {
+              dataflows: [
+                {
+                  agencyID: 'OECD.SDD.NAD',
+                  id: 'DSD_NAAG@DF_NAAG_I',
+                  version: '1.4',
+                  name: 'National Accounts at a Glance',
+                },
+              ],
+            },
+          }),
+      },
+      {
+        match: `${BASE}/dataflow`,
+        respond: () =>
+          cacheableJson({
+            data: {
+              dataflows: [
+                {
+                  agencyID: 'OECD.SDD.NAD',
+                  id: 'DSD_NAAG@DF_NAAG_I',
+                  version: '1.4',
+                  name: 'National Accounts at a Glance',
+                },
+                {
+                  agencyID: 'OECD.ELS.HD',
+                  id: 'DSD_SHA@DF_SHA',
+                  version: 'invalid-ver',
+                  name: 'Health Expenditure',
+                },
+              ],
+            },
+          }),
+      },
+    );
+
+    const svc = new OecdStructureService(BASE);
+    expect(svc.peekCachedDataflows()).toBeUndefined();
+    expect(svc.peekCachedDataflows('OECD.SDD.NAD')).toBeUndefined();
+    expect(svc.peekCachedDataflows('OECD/../bad')).toBeUndefined();
+    expect(http.calls).toHaveLength(0);
+
+    const all = await svc.fetchDataflows(budget());
+    expect(all[0]?.version).toBe('1.4');
+    expect(all[1]?.version).toBeUndefined();
+    expect(svc.peekCachedDataflows()).toEqual(all);
+    expect(svc.peekCachedDataflows('OECD.SDD.NAD')).toBeUndefined();
+    expect(http.calls).toHaveLength(1);
+
+    const scoped = await svc.fetchDataflows(budget(), 'OECD.SDD.NAD');
+    expect(svc.peekCachedDataflows('OECD.SDD.NAD')).toEqual(scoped);
+    expect(http.calls).toHaveLength(2);
+  });
+});
+
+// ── OECD topics (OECD:OECDCS1 categoryscheme + categorisation/all) (#98) ─────
+
+describe('OecdStructureService topics (#98)', () => {
+  const http = createFetchMock();
+  const BASE = 'https://fake.oecd.test';
+
+  const SAMPLE_CATEGORY_SCHEME = {
+    data: {
+      categorySchemes: [
+        {
+          id: 'OECDCS1',
+          agencyID: 'OECD',
+          version: '5.4',
+          categories: [
+            {
+              id: 'AGR',
+              name: 'Agriculture and fisheries',
+              categories: [
+                {
+                  id: 'AGR_TRD',
+                  name: 'Agricultural trade and markets',
+                  categories: [
+                    {
+                      id: 'AGR_TRD_OUT',
+                      name: 'Agricultural market outlook (OECD-FAO agricultural outlook)',
+                    },
+                  ],
+                },
+              ],
+            },
+            {
+              id: 'ECO',
+              name: { en: 'Economy' },
+              categories: [
+                {
+                  id: 'ECO_NAD',
+                  name: 'National accounts',
+                  categories: [
+                    {
+                      id: 'ECO_NAD_GNF',
+                      name: 'Government non-financial accounts',
+                      categories: [{ id: 'ECO_NAD_GNF_PNS', name: 'Pensions' }],
+                    },
+                    {
+                      id: 'ECO_NAD_FBS',
+                      name: 'Financial balance sheets',
+                      categories: [{ id: 'ECO_NAD_FBS_PNS', name: 'Pensions' }],
+                    },
+                  ],
+                },
+              ],
+            },
+            {
+              id: 'FIN',
+              name: 'Finance and investment',
+              categories: [
+                {
+                  id: 'FIN_PIN',
+                  name: 'Pensions and insurance',
+                  categories: [{ id: 'FIN_PIN_PEN', name: 'Pensions' }],
+                },
+              ],
+            },
+            {
+              id: 'GEO',
+              name: 'Regional, rural and urban development',
+              categories: [{ id: 'GEO_URB', name: 'Cities and functional urban areas' }],
+            },
+            {
+              id: 'TRD',
+              name: 'Trade',
+              categories: [
+                {
+                  id: 'TRD_MRK',
+                  name: 'Agricultural trade and markets',
+                  categories: [
+                    {
+                      id: 'TRD_MRK_OUT',
+                      name: 'Agricultural market outlook (OECD-FAO Agricultural Outlook)',
+                    },
+                  ],
+                },
+              ],
+            },
+          ],
+        },
+      ],
+    },
+  };
+
+  const SAMPLE_CATEGORISATIONS = {
+    data: {
+      categorisations: [
+        // Exact catalog version 1.2 replaces stale 1.0 topic (must NOT merge)
+        {
+          source: 'urn:sdmx:org.sdmx.infomodel.datastructure.Dataflow=OECD.ECO:DSD_A@DF_A(1.0)',
+          target: 'urn:sdmx:org.sdmx.infomodel.categoryscheme.Category=OECD:OECDCS1(5.4).TRD',
+        },
+        {
+          source: 'urn:sdmx:org.sdmx.infomodel.datastructure.Dataflow=OECD.ECO:DSD_A@DF_A(1.2)',
+          target:
+            'urn:sdmx:org.sdmx.infomodel.categoryscheme.Category=OECD:OECDCS1(5.4).ECO.ECO_NAD.ECO_NAD_GNF.ECO_NAD_GNF_PNS',
+        },
+        // Catalog version 1.6 absent; must pick highest numeric version 1.4 over 1.2 (DSD_FUA_CLIM@DF_DROUGHT pattern)
+        {
+          source:
+            'urn:sdmx:org.sdmx.infomodel.datastructure.Dataflow=OECD.CFE.EDS:DSD_FUA_CLIM@DF_DROUGHT(1.2)',
+          target: 'urn:sdmx:org.sdmx.infomodel.categoryscheme.Category=OECD:OECDCS1(5.4).TRD',
+        },
+        {
+          source:
+            'urn:sdmx:org.sdmx.infomodel.datastructure.Dataflow=OECD.CFE.EDS:DSD_FUA_CLIM@DF_DROUGHT(1.4)',
+          target:
+            'urn:sdmx:org.sdmx.infomodel.categoryscheme.Category=OECD:OECDCS1(5.4).GEO.GEO_URB',
+        },
+        // Numeric version ordering: 1.14 must beat 1.9 (lexicographically "1.9" > "1.14")
+        {
+          source: 'urn:sdmx:org.sdmx.infomodel.datastructure.Dataflow=OECD.FIN:DSD_NUM@DF_NUM(1.9)',
+          target: 'urn:sdmx:org.sdmx.infomodel.categoryscheme.Category=OECD:OECDCS1(5.4).TRD',
+        },
+        {
+          source:
+            'urn:sdmx:org.sdmx.infomodel.datastructure.Dataflow=OECD.FIN:DSD_NUM@DF_NUM(1.14)',
+          target:
+            'urn:sdmx:org.sdmx.infomodel.categoryscheme.Category=OECD:OECDCS1(5.4).FIN.FIN_PIN.FIN_PIN_PEN',
+        },
+        // Dangling path (not in OECDCS1) must be ignored
+        {
+          source:
+            'urn:sdmx:org.sdmx.infomodel.datastructure.Dataflow=OECD.CFE.EDS:DSD_FUA_CLIM@DF_DROUGHT(1.6)',
+          target:
+            'urn:sdmx:org.sdmx.infomodel.categoryscheme.Category=OECD:OECDCS1(5.4).DELETED.PATH',
+        },
+        // Non-Dataflow source and non-OECDCS1 target must be ignored
+        {
+          source: 'urn:sdmx:org.sdmx.infomodel.datastructure.DataStructure=OECD.ECO:DSD_A(1.2)',
+          target: 'urn:sdmx:org.sdmx.infomodel.categoryscheme.Category=OECD:OECDCS1(5.4).ECO',
+        },
+        {
+          source: 'urn:sdmx:org.sdmx.infomodel.datastructure.Dataflow=OECD.ECO:DSD_OTHER@DF_X(1.0)',
+          target: 'urn:sdmx:org.sdmx.infomodel.categoryscheme.Category=ESTAT:OTHER(1.0).FOO',
+        },
+      ],
+    },
+  };
+
+  beforeEach(() => {
+    http.reset();
+    http.install();
+    process.env.OECD_BASE_URL = BASE;
+    process.env.OECD_TIMEOUT_MS = '5000';
+  });
+
+  afterEach(() => {
+    http.restore();
+  });
+
+  it('compares dot-separated numeric SDMX versions numerically', () => {
+    expect(compareSdmxVersion('1.14', '1.9')).toBeGreaterThan(0);
+    expect(compareSdmxVersion('1.9', '1.14')).toBeLessThan(0);
+    expect(compareSdmxVersion('2.0', '1.99')).toBeGreaterThan(0);
+    expect(compareSdmxVersion('1.2.1', '1.2')).toBeGreaterThan(0);
+    expect(compareSdmxVersion('1.4', '1.2')).toBeGreaterThan(0);
+    expect(compareSdmxVersion('1.0', '1.0')).toBe(0);
+  });
+
+  it('parses recursive 4-level OECDCS1 tree, repeated folded names, and version-resolved categorisations', async () => {
+    http.route(
+      {
+        match: `${BASE}/categoryscheme/OECD/OECDCS1`,
+        respond: () =>
+          Response.json(SAMPLE_CATEGORY_SCHEME, {
+            headers: { 'cache-control': 'public,max-age=7200' },
+          }),
+      },
+      {
+        match: `${BASE}/categorisation/all`,
+        respond: () =>
+          Response.json(SAMPLE_CATEGORISATIONS, {
+            headers: { 'cache-control': 'public,max-age=7200' },
+          }),
+      },
+    );
+
+    const svc = new OecdStructureService(BASE);
+    const index = await svc.fetchTopicsIndex(budget(), 'retry');
+
+    expect(index.tree.topTopics.map((t) => t.path)).toEqual(['AGR', 'ECO', 'FIN', 'GEO', 'TRD']);
+    // 4-level recursive descendants from ECO include ECO_NAD_GNF_PNS and ECO_NAD_FBS_PNS
+    expect(
+      index.tree.descendantsByPath.get('ECO')?.has('ECO.ECO_NAD.ECO_NAD_GNF.ECO_NAD_GNF_PNS'),
+    ).toBe(true);
+    expect(
+      index.tree.descendantsByPath.get('ECO')?.has('ECO.ECO_NAD.ECO_NAD_FBS.ECO_NAD_FBS_PNS'),
+    ).toBe(true);
+    // Repeated folded names: Pensions x3 and case-differing Agricultural market outlook x2
+    expect(index.tree.byFoldedName.get('pensions')?.map((t) => t.path)).toEqual([
+      'ECO.ECO_NAD.ECO_NAD_GNF.ECO_NAD_GNF_PNS',
+      'ECO.ECO_NAD.ECO_NAD_FBS.ECO_NAD_FBS_PNS',
+      'FIN.FIN_PIN.FIN_PIN_PEN',
+    ]);
+    expect(
+      index.tree.byFoldedName
+        .get('agricultural market outlook (oecd-fao agricultural outlook)')
+        ?.map((t) => t.path),
+    ).toEqual(['AGR.AGR_TRD.AGR_TRD_OUT', 'TRD.TRD_MRK.TRD_MRK_OUT']);
+
+    // Exact catalog version 1.2 does NOT merge removed 1.0 topic TRD
+    expect(index.topicsFor({ flowRef: 'OECD.ECO,DSD_A@DF_A', version: '1.2' })).toEqual([
+      { path: 'ECO.ECO_NAD.ECO_NAD_GNF.ECO_NAD_GNF_PNS', name: 'Pensions' },
+    ]);
+    // Catalog 1.6 has only dangling path -> ignored, falls back to highest valid 1.4 (not 1.2)
+    expect(
+      index.topicsFor({ flowRef: 'OECD.CFE.EDS,DSD_FUA_CLIM@DF_DROUGHT', version: '1.6' }),
+    ).toEqual([{ path: 'GEO.GEO_URB', name: 'Cities and functional urban areas' }]);
+    // Catalog 2.0 absent -> numeric 1.14 beats 1.9
+    expect(index.topicsFor({ flowRef: 'OECD.FIN,DSD_NUM@DF_NUM', version: '2.0' })).toEqual([
+      { path: 'FIN.FIN_PIN.FIN_PIN_PEN', name: 'Pensions' },
+    ]);
+    // Uncategorized / non-OECDCS1 flow -> empty
+    expect(index.topicsFor({ flowRef: 'OECD.ECO,DSD_OTHER@DF_X', version: '1.0' })).toEqual([]);
+
+    // Second call hits ResponseCache for both endpoints (still 2 total HTTP calls)
+    const cached = await svc.fetchTopicsIndex(budget(), 'once');
+    expect(cached.tree.topTopics).toHaveLength(5);
+    expect(http.calls).toHaveLength(2);
+    // buildTopicsIndex works directly from cached components too
+    expect(
+      buildTopicsIndex(index.tree, index.categorisations).topicsFor({
+        flowRef: 'OECD.FIN,DSD_NUM@DF_NUM',
+        version: '2.0',
+      }),
+    ).toEqual([{ path: 'FIN.FIN_PIN.FIN_PIN_PEN', name: 'Pensions' }]);
+  });
+
+  it('aborts sibling topic read when one fails and propagates caller abort', async () => {
+    const requests: Request[] = [];
+    http.route(
+      {
+        match: `${BASE}/categoryscheme/OECD/OECDCS1`,
+        respond: (request) => {
+          requests.push(request);
+          return new Response('bad gateway', { status: 502 });
+        },
+      },
+      {
+        match: `${BASE}/categorisation/all`,
+        respond: (request) => {
+          requests.push(request);
+          return stall(request);
+        },
+      },
+    );
+
+    const svc = new OecdStructureService(BASE);
+    await expect(svc.fetchTopicsIndex(budget(), 'once')).rejects.toMatchObject({
+      code: JsonRpcErrorCode.ServiceUnavailable,
+    });
+    const catReq = requests.find((r) => r.url.endsWith('/categorisation/all'));
+    expect(catReq?.signal.aborted).toBe(true);
+
+    // Caller abort propagates as RequestCancelled
+    const caller = new AbortController();
+    caller.abort();
+    await expect(svc.fetchTopicsIndex(budget(caller.signal), 'once')).rejects.toMatchObject({
+      code: JsonRpcErrorCode.RequestCancelled,
+    });
+  });
+});
+
+// ── Related dataflows (RELATED_DATA annotation + warm peek + v2 stubs) (#99) ─
+
+describe('OecdStructureService related_dataflows (#99)', () => {
+  const http = createFetchMock();
+  const BASE = 'https://fake.oecd.test';
+  const DELEGATED = 'https://fake.oecd.test/sti-public/rest';
+
+  function dsdWith(dataflows: unknown[]) {
+    return {
+      data: {
+        dataflows,
+        dataStructures: [
+          {
+            id: 'DSD_REL',
+            dataStructureComponents: {
+              dimensionList: {
+                dimensions: [{ id: 'FREQ', position: 0, name: 'Frequency' }],
+              },
+            },
+          },
+        ],
+      },
+    };
+  }
+
+  beforeEach(() => {
+    http.reset();
+    http.install();
+    process.env.OECD_BASE_URL = BASE;
+    process.env.OECD_TIMEOUT_MS = '5000';
+  });
+
+  afterEach(() => {
+    vi.useRealTimers();
+    http.restore();
+  });
+
+  it('parses V2/v2 RELATED_DATA, strips self-links and invalid segments, deduplicates in order, and ignores categoryscheme links', async () => {
+    http.route(
+      {
+        match: `${BASE}/dataflow/OECD.CTP.TPS/DSD_ETR@DF_ETR_XBRD?references=datastructure`,
+        respond: () =>
+          Response.json(
+            dsdWith([
+              {
+                agencyID: 'OECD.CTP.TPS',
+                id: 'DSD_ETR@DF_ETR_XBRD',
+                annotations: [
+                  {
+                    type: 'RELATED_DATA',
+                    title: 'categoryscheme/OECD/OECDCS1/all/TAX?references=dataflow',
+                  },
+                  {
+                    type: 'RELATED_DATA',
+                    title: 'categoryscheme/OECD/OECDCS1/latest/TAX?references=dataflow',
+                  },
+                  {
+                    type: 'RELATED_DATA',
+                    title: 'v2/structure/dataflow/../evil/DSD_A@DF_A/latest',
+                  },
+                  {
+                    type: 'RELATED_DATA',
+                    title:
+                      'v2/structure/dataflow/,/DSD_RDTAX@DF_RDTAX,..,@BAD,DSD@,DSD_A@DF_B?x=1,dsd_etr@df_etr_xbrd,DSD_RDTAX@DF_RDTAX,DF_BARE_TARGET/latest',
+                  },
+                ],
+              },
+            ]),
+          ),
+      },
+      {
+        match: `${BASE}/dataflow/OECD.SDD.NAD/DSD_NAMAIN10@DF_TABLE4_PPP_P31S14?references=datastructure`,
+        respond: () =>
+          Response.json(
+            dsdWith([
+              {
+                agencyID: 'OECD.SDD.NAD',
+                id: 'DSD_NAMAIN10@DF_TABLE4_PPP_P31S14',
+                annotations: [
+                  {
+                    type: 'RELATED_DATA',
+                    title:
+                      'V2/structure/dataflow/OECD.SDD.NAD/DSD_NAMAIN10@DF_TABLE4_PPP_P31S14/latest',
+                  },
+                ],
+              },
+            ]),
+          ),
+      },
+    );
+
+    const svc = new OecdStructureService(BASE);
+    const parsed = await svc.fetchDataStructure(budget(), 'OECD.CTP.TPS,DSD_ETR@DF_ETR_XBRD');
+    expect(parsed.relatedData).toEqual([{ id: 'DSD_RDTAX@DF_RDTAX' }, { id: 'DF_BARE_TARGET' }]);
+
+    // Self-only flow omits relatedData completely
+    const selfOnly = await svc.fetchDataStructure(
+      budget(),
+      'OECD.SDD.NAD,DSD_NAMAIN10@DF_TABLE4_PPP_P31S14',
+    );
+    expect(selfOnly.relatedData).toBeUndefined();
+    expect('relatedData' in selfOnly).toBe(false);
+  });
+
+  it('carries RELATED_DATA through fallbackMeta on delegated flows when delegated root omits it', async () => {
+    const flowRef = 'OECD.SDD.TPS,DSD_BIMTS@DF_BIMTS_HS2017_4D';
+    const flowPath = '/dataflow/OECD.SDD.TPS/DSD_BIMTS@DF_BIMTS_HS2017_4D?references=datastructure';
+    http.route(
+      {
+        match: `${BASE}${flowPath}`,
+        respond: () =>
+          cacheableJson({
+            data: {
+              dataStructures: [],
+              dataflows: [
+                {
+                  agencyID: 'OECD.SDD.TPS',
+                  id: 'DSD_BIMTS@DF_BIMTS_HS2017_4D',
+                  version: '1.0',
+                  isExternalReference: true,
+                  annotations: [
+                    {
+                      type: 'RELATED_DATA',
+                      title:
+                        'V2/structure/dataflow/OECD.SDD.TPS/DSD_BIMTS@DF_BIMTS_CPA_2_1,DSD_BIMTS@DF_BIMTS_HS2017_2D,DSD_BIMTS_6D@DF_BIMTS_HS2017_6D/latest',
+                    },
+                  ],
+                  links: [
+                    {
+                      rel: 'external',
+                      href: `${DELEGATED}/dataflow/OECD.SDD.TPS/DSD_BIMTS@DF_BIMTS_HS2017_4D/1.0`,
+                    },
+                  ],
+                },
+              ],
+            },
+          }),
+      },
+      {
+        match: `${BASE}/datastructure/OECD.SDD.TPS/DSD_BIMTS`,
+        respond: () => noResultsFound(),
+      },
+      {
+        match: `${DELEGATED}${flowPath}`,
+        respond: () =>
+          cacheableJson(
+            dsdWith([
+              {
+                agencyID: 'OECD.SDD.TPS',
+                id: 'DSD_BIMTS@DF_BIMTS_HS2017_4D',
+                version: '1.0',
+                name: 'BIMTS HS 2017 4-digit',
+                // Delegated root omits RELATED_DATA — must fall back to /public/rest stub!
+              },
+            ]),
+          ),
+      },
+    );
+
+    const svc = new OecdStructureService(BASE);
+    const first = await svc.fetchDataStructure(budget(), flowRef);
+    const second = await svc.fetchDataStructure(budget(), flowRef);
+
+    expect(first.name).toBe('BIMTS HS 2017 4-digit');
+    expect(first.relatedData).toEqual([
+      { agencyId: 'OECD.SDD.TPS', id: 'DSD_BIMTS@DF_BIMTS_CPA_2_1' },
+      { agencyId: 'OECD.SDD.TPS', id: 'DSD_BIMTS@DF_BIMTS_HS2017_2D' },
+      { agencyId: 'OECD.SDD.TPS', id: 'DSD_BIMTS_6D@DF_BIMTS_HS2017_6D' },
+    ]);
+    expect(second.relatedData).toEqual(first.relatedData);
+    expect(http.calls).toHaveLength(3);
+  });
+
+  it('resolves via warm catalog peek (all-agency and per-agency) with 0 requests, and falls back to cached v2 stub read preserving annotation order', async () => {
+    const allCatalogUrl = `${BASE}/dataflow`;
+    const agencyCatalogUrl = `${BASE}/dataflow/OECD.SDD.NAD`;
+    const explicitStubUrl = `${BASE}/v2/structure/dataflow/OECD.SDD.NAD/DSD_EGDNA_CONS_MSI@DF_CONS_MSI,DSD_EGDNA_CONS_INC@DF_CONS_INC/latest?detail=allstubs`;
+    const wildcardStubUrl = `${BASE}/v2/structure/dataflow/*/DSD_RDTAX@DF_RDTAX,DSD_ETR@DF_ETR_BASELINE/latest?detail=allstubs`;
+
+    http.route(
+      {
+        match: allCatalogUrl,
+        respond: () =>
+          cacheableJson({
+            data: {
+              dataflows: [
+                {
+                  agencyID: 'OECD.STI.STP',
+                  id: 'DSD_RDTAX@DF_RDTAX',
+                  name: 'R&D tax expenditure',
+                },
+                {
+                  agencyID: 'OECD.CTP.TPS',
+                  id: 'DSD_ETR@DF_ETR_BASELINE',
+                  name: 'Effective tax rates - Baseline',
+                },
+              ],
+            },
+          }),
+      },
+      {
+        match: agencyCatalogUrl,
+        respond: () =>
+          cacheableJson({
+            data: {
+              dataflows: [
+                {
+                  agencyID: 'OECD.SDD.NAD',
+                  id: 'DSD_EGDNA_CONS_INC@DF_CONS_INC',
+                  name: 'Household consumption by income quintile',
+                },
+                {
+                  agencyID: 'OECD.SDD.NAD',
+                  id: 'DSD_EGDNA_CONS_MSI@DF_CONS_MSI',
+                  name: 'Household consumption by main source of income',
+                },
+              ],
+            },
+          }),
+      },
+      {
+        match: explicitStubUrl,
+        respond: () =>
+          Response.json(
+            {
+              data: {
+                dataflows: [
+                  {
+                    agencyID: 'OECD.SDD.NAD',
+                    id: 'DSD_EGDNA_CONS_INC@DF_CONS_INC',
+                    name: 'Household consumption by income quintile',
+                    version: '1.0',
+                  },
+                  {
+                    agencyID: 'OECD.SDD.NAD',
+                    id: 'DSD_EGDNA_CONS_MSI@DF_CONS_MSI',
+                    name: 'Household consumption by main source of income',
+                    version: '1.0',
+                  },
+                ],
+              },
+            },
+            { headers: { 'cache-control': 'public,max-age=7200' } },
+          ),
+      },
+      {
+        match: wildcardStubUrl,
+        respond: () =>
+          Response.json(
+            {
+              data: {
+                dataflows: [
+                  {
+                    agencyID: 'OECD.CTP.TPS',
+                    id: 'DSD_ETR@DF_ETR_BASELINE',
+                    name: 'Effective tax rates - Baseline',
+                    version: '2.1',
+                  },
+                  {
+                    agencyID: 'OECD.STI.STP',
+                    id: 'DSD_RDTAX@DF_RDTAX',
+                    name: 'R&D tax expenditure',
+                    version: '1.0',
+                  },
+                ],
+              },
+            },
+            { headers: { 'cache-control': 'public,max-age=7200' } },
+          ),
+      },
+    );
+
+    // 1. Cold explicit-agency stub read preserves annotation order (MSI before INC) and caches
+    const coldSvc = new OecdStructureService(BASE);
+    const explicitLinks = [
+      { agencyId: 'OECD.SDD.NAD', id: 'DSD_EGDNA_CONS_MSI@DF_CONS_MSI' },
+      { agencyId: 'OECD.SDD.NAD', id: 'DSD_EGDNA_CONS_INC@DF_CONS_INC' },
+    ];
+    const coldExplicit = await coldSvc.resolveRelatedDataflows(
+      budget(),
+      'OECD.SDD.NAD,DSD_EGDNA_CONS_HHT@DF_CONS_HHT',
+      explicitLinks,
+    );
+    expect(coldExplicit).toEqual({
+      kind: 'read',
+      related: [
+        {
+          flowRef: 'OECD.SDD.NAD,DSD_EGDNA_CONS_MSI@DF_CONS_MSI',
+          name: 'Household consumption by main source of income',
+        },
+        {
+          flowRef: 'OECD.SDD.NAD,DSD_EGDNA_CONS_INC@DF_CONS_INC',
+          name: 'Household consumption by income quintile',
+        },
+      ],
+    });
+    expect(http.calls).toHaveLength(1);
+    expect(http.calls[0]?.request.headers.get('accept')).toBe(
+      'application/vnd.sdmx.structure+json;version=2.0',
+    );
+    await coldSvc.resolveRelatedDataflows(
+      budget(),
+      'OECD.SDD.NAD,DSD_EGDNA_CONS_HHT@DF_CONS_HHT',
+      explicitLinks,
+    );
+    expect(http.calls).toHaveLength(1);
+
+    // 2. Warm single-agency catalog resolves explicit links with 0 stub requests
+    const agencySvc = new OecdStructureService(BASE);
+    await agencySvc.fetchDataflows(budget(), 'OECD.SDD.NAD');
+    const callsBeforeAgencyPeek = http.calls.length;
+    const agencyResolved = await agencySvc.resolveRelatedDataflows(
+      budget(),
+      'OECD.SDD.NAD,DSD_EGDNA_CONS_HHT@DF_CONS_HHT',
+      explicitLinks,
+    );
+    expect(http.calls).toHaveLength(callsBeforeAgencyPeek);
+    expect(agencyResolved).toEqual(coldExplicit);
+
+    // 3. Warm all-agency catalog resolves cross-agency bare-comma links with 0 stub requests
+    const allSvc = new OecdStructureService(BASE);
+    await allSvc.fetchDataflows(budget());
+    const callsBeforeAllPeek = http.calls.length;
+    const allResolved = await allSvc.resolveRelatedDataflows(
+      budget(),
+      'OECD.CTP.TPS,DSD_ETR@DF_ETR_XBRD',
+      [{ id: 'DSD_RDTAX@DF_RDTAX' }, { id: 'DSD_ETR@DF_ETR_BASELINE' }],
+    );
+    expect(http.calls).toHaveLength(callsBeforeAllPeek);
+    expect(allResolved).toEqual({
+      kind: 'read',
+      related: [
+        { flowRef: 'OECD.STI.STP,DSD_RDTAX@DF_RDTAX', name: 'R&D tax expenditure' },
+        { flowRef: 'OECD.CTP.TPS,DSD_ETR@DF_ETR_BASELINE', name: 'Effective tax rates - Baseline' },
+      ],
+    });
+  });
+
+  it('degrades stub timeout/HTTP failure keeping explicit-agency flow_refs and omitting bare-comma links, while propagating caller abort', async () => {
+    vi.useFakeTimers({ now: 0 });
+    const mixedUrl = `${BASE}/v2/structure/dataflow/*/DSD_EXPLICIT@DF_EXP,DSD_BARE@DF_BARE/latest?detail=allstubs`;
+    http.route({ match: mixedUrl, respond: (req) => stall(req) });
+
+    const svc = new OecdStructureService(BASE);
+    const links = [
+      { agencyId: 'OECD.SDD.NAD', id: 'DSD_EXPLICIT@DF_EXP' },
+      { id: 'DSD_BARE@DF_BARE' },
+    ];
+    const pending = svc.resolveRelatedDataflows(
+      budget().within(1500),
+      'OECD.SDD.NAD,DSD_SELF@DF_SELF',
+      links,
+    );
+    await vi.advanceTimersByTimeAsync(1500);
+    const degraded = await pending;
+    expect(degraded).toEqual({
+      kind: 'degraded',
+      related: [{ flowRef: 'OECD.SDD.NAD,DSD_EXPLICIT@DF_EXP' }],
+    });
+
+    // Caller abort propagates as RequestCancelled
+    const caller = new AbortController();
+    queueMicrotask(() => caller.abort());
+    const aborted = observe(
+      svc.resolveRelatedDataflows(
+        budget(caller.signal).within(1500),
+        'OECD.SDD.NAD,DSD_SELF@DF_SELF',
+        links,
+      ),
+    );
+    await vi.advanceTimersByTimeAsync(10);
+    expect(await rejectionOf(aborted)).toMatchObject({ code: JsonRpcErrorCode.RequestCancelled });
+  });
+});
+
+// ── Archived OECD dataflows (#95) ─────────────────────────────────────────────
+
+describe('OecdStructureService archived OECD dataflows (#95)', () => {
+  const PUBLIC_BASE = 'https://sdmx.oecd.test/public/rest';
+  const ARCHIVE_ROOT = 'https://sdmx.oecd.test/archive/rest';
+  const http = createFetchMock();
+
+  const EO83_DSD = {
+    data: {
+      dataflows: [
+        {
+          id: 'DF_EO83_OUTLOOK83',
+          version: '1.0',
+          agencyID: 'OECD',
+          name: 'Economic Outlook No 83 - June 2008 - Public version',
+          structure:
+            'urn:sdmx:org.sdmx.infomodel.datastructure.DataStructure=OECD:DSD_EO83_OUTLOOK83(1.0)',
+        },
+      ],
+      dataStructures: [
+        {
+          id: 'DSD_EO83_OUTLOOK83',
+          version: '1.0',
+          agencyID: 'OECD',
+          dataStructureComponents: {
+            dimensionList: {
+              dimensions: [
+                {
+                  id: 'LOCATION',
+                  position: 0,
+                  conceptIdentity:
+                    'urn:sdmx:org.sdmx.infomodel.conceptscheme.Concept=OECD:CS_EO83_OUTLOOK83(1.0).LOCATION',
+                  localRepresentation: {
+                    enumeration:
+                      'urn:sdmx:org.sdmx.infomodel.codelist.Codelist=OECD:CL_EO83_OUTLOOK83__LOCATION(1.0)',
+                  },
+                },
+                {
+                  id: 'VARIABLE',
+                  position: 1,
+                  conceptIdentity:
+                    'urn:sdmx:org.sdmx.infomodel.conceptscheme.Concept=OECD:CS_EO83_OUTLOOK83(1.0).VARIABLE',
+                  localRepresentation: {
+                    enumeration:
+                      'urn:sdmx:org.sdmx.infomodel.codelist.Codelist=OECD:CL_EO83_OUTLOOK83__VARIABLE(1.0)',
+                  },
+                },
+                {
+                  id: 'FREQUENCY',
+                  position: 2,
+                  conceptIdentity:
+                    'urn:sdmx:org.sdmx.infomodel.conceptscheme.Concept=OECD:CS_EO83_OUTLOOK83(1.0).FREQUENCY',
+                },
+              ],
+              timeDimensions: [
+                {
+                  id: 'TIME_PERIOD',
+                  position: 3,
+                  conceptIdentity:
+                    'urn:sdmx:org.sdmx.infomodel.conceptscheme.Concept=OECD:CS_EO83_OUTLOOK83(1.0).TIME',
+                },
+              ],
+            },
+          },
+        },
+      ],
+    },
+  };
+
+  const EO83_CS = {
+    data: {
+      conceptSchemes: [
+        {
+          id: 'CS_EO83_OUTLOOK83',
+          agencyID: 'OECD',
+          version: '1.0',
+          concepts: [
+            { id: 'LOCATION', name: 'Country' },
+            { id: 'VARIABLE', name: 'Variable' },
+            { id: 'FREQUENCY', name: 'Frequency' },
+            { id: 'TIME', name: 'Time' },
+          ],
+        },
+      ],
+    },
+  };
+
+  beforeEach(() => {
+    http.reset();
+    http.install();
+    process.env.OECD_BASE_URL = PUBLIC_BASE;
+    process.env.OECD_TIMEOUT_MS = '5000';
+  });
+
+  afterEach(() => {
+    http.restore();
+    vi.useRealTimers();
+  });
+
+  it('fetches and caches /archive/rest/dataflow/OECD/all/latest with archived: true and delegates fetchDataflows("oecd")', async () => {
+    http.route({
+      match: `${ARCHIVE_ROOT}/dataflow/OECD/all/latest`,
+      respond: () =>
+        cacheableJson({
+          data: {
+            dataflows: [
+              {
+                agencyID: 'OECD',
+                id: 'DF_FDI_FLOW_PARTNER',
+                version: '1.0',
+                name: 'FDI flows by partner country',
+                structure:
+                  'urn:sdmx:org.sdmx.infomodel.datastructure.DataStructure=OECD:DSD_FDI_FLOW_PARTNER(1.0)',
+              },
+              {
+                agencyID: 'OECD',
+                id: 'DF_BLI',
+                version: '1.0',
+                name: 'Better Life Index',
+                structure:
+                  'urn:sdmx:org.sdmx.infomodel.datastructure.DataStructure=OECD:DSD_BLI(1.0)',
+              },
+            ],
+          },
+        }),
+    });
+
+    const svc = new OecdStructureService(PUBLIC_BASE);
+    expect(svc.peekCachedArchivedDataflows()).toBeUndefined();
+
+    const first = await svc.fetchArchivedDataflows(budget());
+    expect(first).toEqual([
+      {
+        flowRef: 'OECD,DF_FDI_FLOW_PARTNER',
+        agencyId: 'OECD',
+        archived: true,
+        flowId: 'DF_FDI_FLOW_PARTNER',
+        dsdId: 'DSD_FDI_FLOW_PARTNER',
+        name: 'FDI flows by partner country',
+        version: '1.0',
+      },
+      {
+        flowRef: 'OECD,DF_BLI',
+        agencyId: 'OECD',
+        archived: true,
+        flowId: 'DF_BLI',
+        dsdId: 'DSD_BLI',
+        name: 'Better Life Index',
+        version: '1.0',
+      },
+    ]);
+    expect(http.calls).toHaveLength(1);
+
+    // Warm cache serves repeat fetchArchivedDataflows, peekCachedDataflows('oecd'), and fetchDataflows('oecd') with 0 requests
+    expect(svc.peekCachedArchivedDataflows()).toEqual(first);
+    expect(svc.peekCachedDataflows('oecd')).toEqual(first);
+    const second = await svc.fetchDataflows(budget(), 'oecd');
+    expect(second).toEqual(first);
+    expect(http.calls).toHaveLength(1);
+  });
+
+  it('routes OECD and lowercase oecd structure, concept scheme, versions, last-updated, and query structure to archiveRoot', async () => {
+    http.route(
+      {
+        match: `${ARCHIVE_ROOT}/dataflow/OECD/DF_EO83_OUTLOOK83?references=datastructure`,
+        respond: () => cacheableJson(EO83_DSD),
+      },
+      {
+        match: `${ARCHIVE_ROOT}/conceptscheme/OECD/CS_EO83_OUTLOOK83/1.0`,
+        respond: () => cacheableJson(EO83_CS),
+      },
+      {
+        match: `${ARCHIVE_ROOT}/dataflow/OECD/DF_EO83_OUTLOOK83/all`,
+        respond: () => cacheableJson({ data: { dataflows: EO83_DSD.data.dataflows } }),
+      },
+      {
+        match: `${ARCHIVE_ROOT}/contentconstraint/OECD/CR_A_DF_EO83_OUTLOOK83/1.0?detail=allstubs`,
+        respond: () =>
+          cacheableJson({
+            data: { contentConstraints: [{ validFrom: '2024-04-26T16:13:25Z' }] },
+          }),
+      },
+    );
+
+    const svc = new OecdStructureService(PUBLIC_BASE);
+    const dsd = await svc.fetchDataStructure(budget(), 'oecd,DF_EO83_OUTLOOK83');
+    expect(dsd).toMatchObject({
+      agencyId: 'oecd',
+      archived: true,
+      canonicalFlowRef: 'OECD,DF_EO83_OUTLOOK83',
+      dataRoot: ARCHIVE_ROOT,
+      serviceRoot: ARCHIVE_ROOT,
+      version: '1.0',
+      name: 'Economic Outlook No 83 - June 2008 - Public version',
+    });
+    expect(dsd.dimensions.map((d) => [d.id, d.name])).toEqual([
+      ['LOCATION', 'Country'],
+      ['VARIABLE', 'Variable'],
+      ['FREQUENCY', 'Frequency'],
+    ]);
+    expect(dsd.timeDimension).toEqual({ id: 'TIME_PERIOD', name: 'Time', position: 4 });
+
+    // Canonical OECD ref shares cache entry with lowercase oecd (0 extra requests!)
+    const qs = await svc.fetchQueryStructure(budget(), 'OECD,DF_EO83_OUTLOOK83');
+    expect(qs).toEqual({
+      archived: true,
+      canonicalFlowRef: 'OECD,DF_EO83_OUTLOOK83',
+      dimensionCount: 3,
+      dimensionIds: ['LOCATION', 'VARIABLE', 'FREQUENCY'],
+      dataRoot: ARCHIVE_ROOT,
+      version: '1.0',
+    });
+    expect(http.calls).toHaveLength(2);
+
+    // Direct fetchDataflowVersions / fetchDataLastUpdated without root arg default to archiveRoot
+    expect(await svc.fetchDataflowVersions(budget(), 'oecd,DF_EO83_OUTLOOK83')).toEqual({
+      kind: 'read',
+      versions: ['1.0'],
+    });
+    expect(await svc.fetchDataLastUpdated(budget(), 'oecd,DF_EO83_OUTLOOK83', '1.0')).toEqual({
+      kind: 'read',
+      lastUpdated: '2024-04-26T16:13:25Z',
+    });
+    expect(http.calls.map((c) => c.request.url)).toEqual([
+      `${ARCHIVE_ROOT}/dataflow/OECD/DF_EO83_OUTLOOK83?references=datastructure`,
+      `${ARCHIVE_ROOT}/conceptscheme/OECD/CS_EO83_OUTLOOK83/1.0`,
+      `${ARCHIVE_ROOT}/dataflow/OECD/DF_EO83_OUTLOOK83/all`,
+      `${ARCHIVE_ROOT}/contentconstraint/OECD/CR_A_DF_EO83_OUTLOOK83/1.0?detail=allstubs`,
+    ]);
+  });
+
+  it('keeps dual-listed non-OECD flows delegating to /archive/rest via /public/rest without archived: true', async () => {
+    http.route(
+      {
+        match: `${PUBLIC_BASE}/dataflow/OECD.SDD.TPS/DSD_PDB@DF_PDB_LV?references=datastructure`,
+        respond: () =>
+          cacheableJson({
+            data: {
+              dataflows: [
+                {
+                  agencyID: 'OECD.SDD.TPS',
+                  id: 'DSD_PDB@DF_PDB_LV',
+                  version: '1.0',
+                  isExternalReference: true,
+                  links: [
+                    {
+                      rel: 'external',
+                      href: `${ARCHIVE_ROOT}/dataflow/OECD.SDD.TPS/DSD_PDB@DF_PDB_LV/1.0`,
+                    },
+                  ],
+                },
+              ],
+            },
+          }),
+      },
+      {
+        match: `${PUBLIC_BASE}/datastructure/OECD.SDD.TPS/DSD_PDB`,
+        respond: () => noResultsFound(),
+      },
+      {
+        match: `${ARCHIVE_ROOT}/dataflow/OECD.SDD.TPS/DSD_PDB@DF_PDB_LV?references=datastructure`,
+        respond: () =>
+          cacheableJson({
+            data: {
+              dataflows: [
+                {
+                  agencyID: 'OECD.SDD.TPS',
+                  id: 'DSD_PDB@DF_PDB_LV',
+                  version: '1.0',
+                  name: 'GDP per capita and productivity levels',
+                },
+              ],
+              dataStructures: [
+                {
+                  id: 'DSD_PDB',
+                  dataStructureComponents: {
+                    dimensionList: {
+                      dimensions: [{ id: 'REF_AREA', position: 0 }],
+                    },
+                  },
+                },
+              ],
+            },
+          }),
+      },
+    );
+
+    const svc = new OecdStructureService(PUBLIC_BASE);
+    const dsd = await svc.fetchDataStructure(budget(), 'OECD.SDD.TPS,DSD_PDB@DF_PDB_LV');
+    expect(dsd.serviceRoot).toBe(ARCHIVE_ROOT);
+    expect(dsd.dataRoot).toBe(ARCHIVE_ROOT);
+    expect(dsd.archived).toBeUndefined();
+  });
+
+  it('resolves RELATED_DATA links pointing to archived OECD flows via archiveRoot stubs or warm archive cache', async () => {
+    http.route(
+      {
+        match: `${ARCHIVE_ROOT}/v2/structure/dataflow/OECD/DF_FDI_FLOW_PARTNER/latest?detail=allstubs`,
+        respond: () =>
+          cacheableJson({
+            data: {
+              dataflows: [
+                {
+                  agencyID: 'OECD',
+                  id: 'DF_FDI_FLOW_PARTNER',
+                  version: '1.0',
+                  name: 'FDI flows by partner country',
+                },
+              ],
+            },
+          }),
+      },
+      {
+        match: `${ARCHIVE_ROOT}/dataflow/OECD/all/latest`,
+        respond: () =>
+          cacheableJson({
+            data: {
+              dataflows: [
+                {
+                  agencyID: 'OECD',
+                  id: 'DF_FDI_FLOW_PARTNER',
+                  version: '1.0',
+                  name: 'FDI flows by partner country',
+                  structure:
+                    'urn:sdmx:org.sdmx.infomodel.datastructure.DataStructure=OECD:DSD_FDI_FLOW_PARTNER(1.0)',
+                },
+              ],
+            },
+          }),
+      },
+    );
+
+    // Cold path uses archiveRoot v2 stub endpoint
+    const coldSvc = new OecdStructureService(PUBLIC_BASE);
+    const cold = await coldSvc.resolveRelatedDataflows(
+      budget(),
+      'OECD.DAF.INV,DSD_FDI@DF_FDI_FLOW_CTRY',
+      [{ agencyId: 'OECD', id: 'DF_FDI_FLOW_PARTNER' }],
+    );
+    expect(cold).toEqual({
+      kind: 'read',
+      related: [{ flowRef: 'OECD,DF_FDI_FLOW_PARTNER', name: 'FDI flows by partner country' }],
+    });
+    expect(http.calls.map((c) => c.request.url)).toEqual([
+      `${ARCHIVE_ROOT}/v2/structure/dataflow/OECD/DF_FDI_FLOW_PARTNER/latest?detail=allstubs`,
+    ]);
+
+    // Warm archive catalog resolves explicit OECD related link with 0 v2 stub requests
+    const warmSvc = new OecdStructureService(PUBLIC_BASE);
+    await warmSvc.fetchArchivedDataflows(budget());
+    const callsBefore = http.calls.length;
+    const warm = await warmSvc.resolveRelatedDataflows(
+      budget(),
+      'OECD.DAF.INV,DSD_FDI@DF_FDI_FLOW_CTRY',
+      [{ agencyId: 'OECD', id: 'DF_FDI_FLOW_PARTNER' }],
+    );
+    expect(http.calls).toHaveLength(callsBefore);
+    expect(warm).toEqual(cold);
+  });
+
+  it('uses archiveRoot for missing-edition lookup on archived flows', async () => {
+    http.route(
+      {
+        match: `${ARCHIVE_ROOT}/dataflow/OECD/DF_EO83_OUTLOOK83/2.0?references=datastructure`,
+        respond: () => noResultsFound(),
+      },
+      {
+        match: `${ARCHIVE_ROOT}/dataflow/OECD/DF_EO83_OUTLOOK83?references=datastructure`,
+        respond: () => cacheableJson(EO83_DSD),
+      },
+      {
+        match: `${ARCHIVE_ROOT}/dataflow/OECD/DF_EO83_OUTLOOK83/all`,
+        respond: () => cacheableJson({ data: { dataflows: EO83_DSD.data.dataflows } }),
+      },
+    );
+
+    const svc = new OecdStructureService(PUBLIC_BASE);
+    await expect(
+      svc.fetchDataStructure(budget(), 'OECD,DF_EO83_OUTLOOK83', '2.0'),
+    ).rejects.toMatchObject({
+      code: JsonRpcErrorCode.NotFound,
+      message: expect.stringContaining('Published editions: 1.0.'),
+    });
   });
 });
 

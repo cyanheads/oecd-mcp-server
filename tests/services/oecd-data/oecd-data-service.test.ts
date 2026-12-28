@@ -2304,3 +2304,104 @@ describe('OecdDataService.fetchData — #78 SOURCE component collision', () => {
     expect(result.rows[0]?.source).toBe('OECD');
   });
 });
+
+describe('OecdDataService archived OECD dataflows (#95)', () => {
+  const ARCHIVE_OBS = {
+    data: {
+      dataSets: [{ observations: { '0:0:0:0': [6.11, 0] } }],
+      structures: [
+        {
+          links: [
+            {
+              rel: 'datastructure',
+              urn: 'urn:sdmx:org.sdmx.infomodel.datastructure.Dataflow=OECD:DF_EO83_OUTLOOK83(1.0)',
+            },
+          ],
+          dimensions: {
+            observation: [
+              { id: 'LOCATION', keyPosition: 0, values: [{ id: 'USA', name: 'United States' }] },
+              {
+                id: 'VARIABLE',
+                keyPosition: 1,
+                values: [{ id: 'UNR', name: 'Unemployment rate' }],
+              },
+              { id: 'FREQUENCY', keyPosition: 2, values: [{ id: 'A', name: 'Annual' }] },
+              { id: 'TIME_PERIOD', keyPosition: 3, values: [{ id: '2006', name: '2006' }] },
+            ],
+          },
+          attributes: { observation: [{ id: 'OBS_STATUS', values: [{ value: 'A' }] }] },
+        },
+      ],
+    },
+  };
+
+  const http = createFetchMock();
+
+  beforeEach(() => {
+    http.reset();
+    http.install();
+  });
+
+  afterEach(() => {
+    http.restore();
+  });
+
+  it('routes agency OECD (case-insensitive) directly to archiveRoot even without dataRoot (wildcard all key)', async () => {
+    const publicBase = 'https://proxy.oecd.test/oecd/public/rest';
+    const expectedUrl =
+      'https://proxy.oecd.test/oecd/archive/rest/data/OECD,DF_EO83_OUTLOOK83/all?dimensionAtObservation=AllDimensions';
+    http.route({
+      match: expectedUrl,
+      respond: () => Response.json(ARCHIVE_OBS),
+    });
+
+    const svc = new OecdDataService(publicBase);
+    const result = await svc.fetchData(new UpstreamBudget(), 'oecd,DF_EO83_OUTLOOK83', 'all');
+
+    expect(http.calls.map((c) => c.request.url)).toEqual([expectedUrl]);
+    expect(result.serviceRoot).toBe('https://proxy.oecd.test/oecd/archive/rest');
+    expect(result.version).toBe('1.0');
+    expect(result.rowCount).toBe(1);
+    expect(result.rows[0]).toMatchObject({
+      LOCATION_code: 'USA',
+      VARIABLE_code: 'UNR',
+      value: 6.11,
+    });
+  });
+
+  it('returns an empty result with serviceRoot set to archiveRoot on 404 NoRecordsFound', async () => {
+    const bareOrigin = 'https://fake.oecd.test';
+    const expectedUrl =
+      'https://fake.oecd.test/archive/rest/data/OECD,DF_EO83_OUTLOOK83/ZZZ.UNR.A?dimensionAtObservation=AllDimensions';
+    http.route({
+      match: expectedUrl,
+      respond: () => new Response('NoRecordsFound', { status: 404 }),
+    });
+
+    const svc = new OecdDataService(bareOrigin);
+    const result = await svc.fetchData(new UpstreamBudget(), 'OECD,DF_EO83_OUTLOOK83', 'ZZZ.UNR.A');
+
+    expect(http.calls.map((c) => c.request.url)).toEqual([expectedUrl]);
+    expect(result.rowCount).toBe(0);
+    expect(result.serviceRoot).toBe('https://fake.oecd.test/archive/rest');
+  });
+
+  it('does not shortcut non-OECD agencies to archiveRoot when dataRoot is unset', async () => {
+    const publicBase = 'https://sdmx.oecd.test/public/rest';
+    const primaryUrl = `${publicBase}/data/OECD.SDD.TPS,DSD_PDB%40DF_PDB_LV/all?dimensionAtObservation=AllDimensions`;
+    http.route({
+      match: primaryUrl,
+      respond: () => Response.json(ARCHIVE_OBS),
+    });
+
+    const svc = new OecdDataService(publicBase);
+    const result = await svc.fetchData(
+      new UpstreamBudget(),
+      'OECD.SDD.TPS,DSD_PDB@DF_PDB_LV',
+      'all',
+    );
+
+    expect(http.calls.map((c) => c.request.url)).toEqual([primaryUrl]);
+    expect(result.serviceRoot).toBe(publicBase);
+  });
+});

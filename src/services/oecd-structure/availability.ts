@@ -9,11 +9,12 @@
 
 import { JsonRpcErrorCode, McpError } from '@cyanheads/mcp-ts-core/errors';
 import { DATE_REJECTION, NORMALIZED_AWAY_KEY } from '@/services/oecd-data/oecd-data-service.js';
+import { isArchivedAgency } from '@/services/oecd-http/external-service-root.js';
 import { upstreamStatus } from '@/services/oecd-http/oecd-http.js';
 import { isBudgetExpiry, type UpstreamBudget } from '@/services/oecd-http/upstream-budget.js';
 import { versionFromDataflowUrn } from './dataflow-version.js';
-import { getStructureService } from './oecd-structure-service.js';
-import type { OecdDataStructure, OecdDimension } from './types.js';
+import { formatFlowRef, getStructureService, parseFlowRef } from './oecd-structure-service.js';
+import type { OecdCode, OecdDataStructure, OecdDimension } from './types.js';
 
 /** What OECD reports as available for a dataflow under one key. */
 export interface OecdAvailability {
@@ -36,6 +37,20 @@ export interface OecdAvailability {
   readonly timeRange: { readonly end: string; readonly start: string } | undefined;
 }
 
+/** One codelist attached to an `availableconstraint?...&references=codelist` response. */
+export interface AttachedCodelist {
+  readonly codes: readonly OecdCode[];
+  /** Codelist reference `${agencyID},${id}` matching {@link OecdDimension.codelistRef}. */
+  readonly ref: string;
+  readonly version?: string | undefined;
+}
+
+/** Availability record together with any codelists attached via `references=codelist`. */
+export interface OecdAvailabilityWithCodelists extends OecdAvailability {
+  /** Attached codelists keyed by `${agencyID},${id}`, preserving multiple revisions if present. */
+  readonly codelists: ReadonlyMap<string, readonly AttachedCodelist[]>;
+}
+
 /** The outcome of a best-effort availability read. */
 export type AvailabilityOutcome =
   | { readonly availability: OecdAvailability; readonly kind: 'read' }
@@ -43,6 +58,12 @@ export type AvailabilityOutcome =
   | { readonly failure: string; readonly kind: 'failed' }
   /** OECD rejected the requested period bounds with its date-format text. */
   | { readonly detail: string; readonly kind: 'invalid_period' };
+
+/** The outcome of a best-effort codelist-aware availability read. */
+export type AvailabilityWithCodelistsOutcome =
+  | { readonly availability: OecdAvailabilityWithCodelists; readonly kind: 'read' }
+  /** `failure` says what went wrong, in a clause fit for a notice. */
+  | { readonly failure: string; readonly kind: 'failed' };
 
 /** Optional SDMX period bounds as passed to an upstream read. */
 interface PeriodBounds {
@@ -128,6 +149,14 @@ export function dotOnlyKeyNotice(key: string, dimensionCount: number): string | 
  * datastructure's `dataRoot` or a data result's `serviceRoot`. Bounds narrow
  * available codes and the count. OECD may still report the source time range.
  */
+/** Canonicalize an archived `OECD` agency segment to uppercase in availability URLs. */
+function availabilityFlowRef(dsd: Pick<OecdDataStructure, 'canonicalFlowRef' | 'flowRef'>): string {
+  const raw = dsd.canonicalFlowRef ?? dsd.flowRef;
+  const parts = parseFlowRef(raw);
+  if (!parts || !isArchivedAgency(parts.agencyId)) return raw;
+  return formatFlowRef({ ...parts, agencyId: 'OECD' });
+}
+
 export async function readAvailability(
   budget: UpstreamBudget,
   dsd: Pick<OecdDataStructure, 'canonicalFlowRef' | 'dataRoot' | 'flowRef' | 'version'>,
@@ -136,9 +165,35 @@ export async function readAvailability(
   bounds?: PeriodBounds,
   version?: string,
 ): Promise<AvailabilityOutcome> {
-  const targetFlowRef = dsd.canonicalFlowRef ?? dsd.flowRef;
+  const targetFlowRef = availabilityFlowRef(dsd);
   // The path percent-encodes the `@` of a combined flow ref.
   const flow = targetFlowRef.replaceAll('@', '%40') + (version === undefined ? '' : `,${version}`);
+  const keyPath = availabilityKey(key);
+  const expected = version ?? dsd.version;
+
+  // Reuse a warm `?mode=available&references=codelist` cache entry populated by
+  // `oecd_get_dataset_info` when no period bounds narrow the query.
+  if (bounds?.startPeriod === undefined && bounds?.endPeriod === undefined) {
+    const codelistUrl = `${root}/availableconstraint/${flow}/${keyPath}/all/all?${new URLSearchParams({ mode: 'available', references: 'codelist' })}`;
+    const warm = getStructureService().peekStructure<
+      OecdAvailabilityWithCodelists & { readonly dataflowVersions?: readonly string[] }
+    >(codelistUrl);
+    if (warm !== undefined) {
+      const different =
+        expected === undefined
+          ? undefined
+          : warm.dataflowVersions?.find((edition) => edition !== expected);
+      if (different !== undefined) {
+        return {
+          kind: 'failed',
+          failure: `OECD returned availability for edition ${different} instead of ${expected}`,
+        };
+      }
+      const { codelists: _codelists, dataflowVersions: _versions, ...availability } = warm;
+      return { availability, kind: 'read' };
+    }
+  }
+
   const search = new URLSearchParams({ mode: 'available' });
   if (bounds?.startPeriod !== undefined) search.set('startPeriod', bounds.startPeriod);
   if (bounds?.endPeriod !== undefined) search.set('endPeriod', bounds.endPeriod);
@@ -149,12 +204,11 @@ export async function readAvailability(
         attempts: 'once',
         decode: (payload) => parseAvailability(payload, targetFlowRef),
         failureMessage: `Failed to fetch OECD availability for ${targetFlowRef}`,
-        url: `${root}/availableconstraint/${flow}/${availabilityKey(key)}/all/all?${search}`,
+        url: `${root}/availableconstraint/${flow}/${keyPath}/all/all?${search}`,
       },
     );
     // The cache holds what OECD sent, independent of the DSD edition each
     // waiter is comparing it with. An unversioned URL can survive a rollover.
-    const expected = version ?? dsd.version;
     const different =
       expected === undefined
         ? undefined
@@ -181,6 +235,182 @@ export async function readAvailability(
     }
     return { failure: failureClause(err), kind: 'failed' };
   }
+}
+
+/**
+ * Read available codes and attached codelists for every dimension under `key`
+ * in one structure request (`?mode=available&references=codelist`), cached
+ * independently in `ResponseCache` from `?mode=available`.
+ *
+ * Caller cancellation, budget expiry (`isBudgetExpiry`), and non-`McpError`
+ * faults propagate; HTTP, parse, timeout, and edition-mismatch failures degrade
+ * to `{ kind: 'failed', failure }`.
+ */
+export async function readAvailabilityWithCodelists(
+  budget: UpstreamBudget,
+  dsd: Pick<OecdDataStructure, 'canonicalFlowRef' | 'dataRoot' | 'flowRef' | 'version'>,
+  key: string | undefined,
+  root: string = dsd.dataRoot,
+  version?: string,
+): Promise<AvailabilityWithCodelistsOutcome> {
+  const targetFlowRef = availabilityFlowRef(dsd);
+  const flow = targetFlowRef.replaceAll('@', '%40') + (version === undefined ? '' : `,${version}`);
+  const search = new URLSearchParams({ mode: 'available', references: 'codelist' });
+  try {
+    const { dataflowVersions, ...availability } = await getStructureService().readStructure(
+      budget,
+      {
+        attempts: 'once',
+        decode: (payload) => parseAvailabilityWithCodelists(payload, targetFlowRef),
+        failureMessage: `Failed to fetch OECD availability with codelists for ${targetFlowRef}`,
+        url: `${root}/availableconstraint/${flow}/${availabilityKey(key)}/all/all?${search}`,
+      },
+    );
+    const expected = version ?? dsd.version;
+    const different =
+      expected === undefined
+        ? undefined
+        : dataflowVersions?.find((edition) => edition !== expected);
+    if (different !== undefined) {
+      return {
+        kind: 'failed',
+        failure: `OECD returned availability for edition ${different} instead of ${expected}`,
+      };
+    }
+    return { availability, kind: 'read' };
+  } catch (err) {
+    if (budget.signal?.aborted || isBudgetExpiry(err) || !(err instanceof McpError)) throw err;
+    if (err.code === JsonRpcErrorCode.RequestCancelled) throw err;
+    return { failure: failureClause(err), kind: 'failed' };
+  }
+}
+
+/**
+ * The codelist narrowed to the codes with data, in codelist order, followed by
+ * any code with data the codelist does not list, labelled by its own id.
+ */
+export function codesWithData(
+  codelist: readonly OecdCode[],
+  withData: readonly string[],
+): OecdCode[] {
+  const wanted = new Set(withData);
+  const listed = new Set<string>();
+  const result: OecdCode[] = [];
+  for (const code of codelist) {
+    if (wanted.has(code.id) && !listed.has(code.id)) {
+      listed.add(code.id);
+      result.push(code);
+    }
+  }
+  for (const id of wanted) {
+    if (!listed.has(id)) {
+      result.push({ id, name: id });
+    }
+  }
+  return result;
+}
+
+/**
+ * Resolve one dimension's available codes and labels from a codelist-aware
+ * availability response. Matches `dimension.codelistRef` (preferring
+ * `dimension.codelistVersion` when multiple revisions appear) rather than array
+ * position, filters to `cubeRegions[].keyValues` for `dimension.id`, and falls
+ * back to `{ id, name: id }` for uncoded dimensions or unlisted codes.
+ */
+export function resolveDimensionAvailableCodes(
+  availability: OecdAvailabilityWithCodelists,
+  dimension: Pick<OecdDimension, 'codelistRef' | 'codelistVersion' | 'id'>,
+): OecdCode[] {
+  const withData = availability.codes.get(dimension.id);
+  if (!withData || withData.length === 0) return [];
+  const candidates =
+    dimension.codelistRef === undefined
+      ? undefined
+      : availability.codelists.get(dimension.codelistRef);
+  const matched =
+    candidates === undefined || candidates.length === 0
+      ? undefined
+      : ((dimension.codelistVersion !== undefined
+          ? candidates.find((cl) => cl.version === dimension.codelistVersion)
+          : undefined) ?? candidates[0]);
+  return codesWithData(matched?.codes ?? [], withData);
+}
+
+/** Read an OECD localized string value (plain string or `{lang: text}` map). */
+function localizedCodeLabel(primary: unknown, plural: unknown): string | undefined {
+  const pick = (value: unknown): string | undefined => {
+    if (typeof value === 'string') return value.trim() || undefined;
+    if (value && typeof value === 'object') {
+      const first = Object.values(value as Record<string, unknown>)[0];
+      return typeof first === 'string' ? first.trim() || undefined : undefined;
+    }
+    return;
+  };
+  return pick(primary) ?? pick(plural);
+}
+
+/**
+ * Decode an `availableconstraint?mode=available&references=codelist` response.
+ * Treats an omitted `data.codelists` or an attached codelist with `codes: undefined`
+ * (zero-observation responses) as empty; throws `TypeError` on malformed shapes.
+ */
+export function parseAvailabilityWithCodelists(
+  payload: unknown,
+  flowRef?: string,
+): OecdAvailabilityWithCodelists {
+  const base = parseAvailability(payload, flowRef);
+  const rawCodelists = (payload as { data: { codelists?: unknown } }).data.codelists;
+  const codelists = new Map<string, AttachedCodelist[]>();
+  if (rawCodelists !== undefined) {
+    if (!Array.isArray(rawCodelists)) {
+      throw new TypeError('availableconstraint codelists is not a list');
+    }
+    for (const rawCl of rawCodelists) {
+      if (!rawCl || typeof rawCl !== 'object' || Array.isArray(rawCl)) {
+        throw new TypeError('availableconstraint codelist entry is not an object');
+      }
+      const cl = rawCl as Record<string, unknown>;
+      if (typeof cl.agencyID !== 'string' || typeof cl.id !== 'string') {
+        throw new TypeError('availableconstraint codelist entry is missing agencyID or id');
+      }
+      let parsedCodes: OecdCode[];
+      if (cl.codes === undefined) {
+        parsedCodes = [];
+      } else if (!Array.isArray(cl.codes)) {
+        throw new TypeError(
+          `availableconstraint codelist ${cl.agencyID},${cl.id} codes is not a list`,
+        );
+      } else {
+        parsedCodes = cl.codes.map((rawCode): OecdCode => {
+          if (!rawCode || typeof rawCode !== 'object' || Array.isArray(rawCode)) {
+            throw new TypeError(
+              `availableconstraint codelist ${cl.agencyID},${cl.id} contains a non-object code`,
+            );
+          }
+          const c = rawCode as Record<string, unknown>;
+          const id = String(c.id ?? '');
+          const name = localizedCodeLabel(c.name, c.names) ?? id;
+          const parent = typeof c.parent === 'string' && c.parent.length > 0 ? c.parent : undefined;
+          return {
+            id,
+            name,
+            ...(parent !== undefined ? { parent } : {}),
+          };
+        });
+      }
+      const ref = `${cl.agencyID},${cl.id}`;
+      const version = typeof cl.version === 'string' ? cl.version.trim() || undefined : undefined;
+      const entry: AttachedCodelist = {
+        codes: parsedCodes,
+        ref,
+        ...(version !== undefined ? { version } : {}),
+      };
+      const existing = codelists.get(ref);
+      if (existing) existing.push(entry);
+      else codelists.set(ref, [entry]);
+    }
+  }
+  return { ...base, codelists };
 }
 
 /** What went wrong with a failed read, as a clause: "OECD answered HTTP 500". */
@@ -347,6 +577,26 @@ export function describeFindings(findings: readonly SegmentFinding[]): string[] 
         ]
       : []),
   ]);
+}
+
+/**
+ * Distinct raw identifiers named by {@link describeFindings} — each finding's
+ * dimension ID, case-only pinned and available codes, and codes without data —
+ * for passing alongside raw clauses to error `literals`.
+ */
+export function findingCodes(findings: readonly SegmentFinding[]): string[] {
+  const codes = new Set<string>();
+  for (const finding of findings) {
+    codes.add(finding.dimensionId);
+    for (const { available, pinned } of finding.caseOnly) {
+      codes.add(pinned);
+      codes.add(available);
+    }
+    for (const code of finding.withoutData) {
+      codes.add(code);
+    }
+  }
+  return [...codes];
 }
 
 type PeriodDays = { first: string; last: string } | null | undefined;

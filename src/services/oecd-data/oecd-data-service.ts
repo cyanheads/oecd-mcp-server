@@ -12,6 +12,10 @@ import {
 } from '@cyanheads/mcp-ts-core/errors';
 import { getServerConfig } from '@/config/server-config.js';
 import {
+  archiveServiceRoot,
+  isArchivedAgency,
+} from '@/services/oecd-http/external-service-root.js';
+import {
   decodeUpstream,
   fetchOecd,
   type RequestWindow,
@@ -349,20 +353,24 @@ export class OecdDataService {
 
     // The combined form needs `@` percent-encoded; a bare DF-only ref has no
     // datastructure part and is sent as published.
+    const archived = isArchivedAgency(parts.agencyId);
+    const requestAgency = archived ? 'OECD' : parts.agencyId;
     const encodedFlowId = parts.dsdId ? `${parts.dsdId}%40${parts.dfId}` : parts.dfId;
     const pathKey = NORMALIZED_AWAY_KEY.test(key) ? 'all' : key;
-    let path = `/data/${parts.agencyId},${encodedFlowId}${version === undefined ? '' : `,${version}`}/${pathKey}?dimensionAtObservation=AllDimensions`;
+    let path = `/data/${requestAgency},${encodedFlowId}${version === undefined ? '' : `,${version}`}/${pathKey}?dimensionAtObservation=AllDimensions`;
     if (startPeriod) path += `&startPeriod=${encodeURIComponent(startPeriod)}`;
     if (endPeriod) path += `&endPeriod=${encodeURIComponent(endPeriod)}`;
     if (lastNObservations !== undefined) path += `&lastNObservations=${lastNObservations}`;
 
-    // A structure lookup can establish that a different root owns the data.
-    // Reuse that decision and keep configured-root discovery for other calls.
-    if (dataRoot !== undefined && dataRoot !== this.baseUrl) {
+    // A structure lookup can establish that a different root owns the data,
+    // and agency `OECD` always lives on the archive root (including wildcard
+    // `all` keys that skip the structure lookup).
+    const effectiveDataRoot = dataRoot ?? (archived ? archiveServiceRoot(this.baseUrl) : undefined);
+    if (effectiveDataRoot !== undefined && (effectiveDataRoot !== this.baseUrl || archived)) {
       return settleObservations(
-        loadObservations(budget, `${dataRoot}${path}`),
+        loadObservations(budget, `${effectiveDataRoot}${path}`),
         canonicalFlowRef,
-        dataRoot,
+        effectiveDataRoot,
         version,
       );
     }

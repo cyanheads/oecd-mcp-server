@@ -13,7 +13,11 @@ import {
   serviceUnavailable,
 } from '@cyanheads/mcp-ts-core/errors';
 import { getServerConfig } from '@/config/server-config.js';
-import { externalServiceRootOf } from '@/services/oecd-http/external-service-root.js';
+import {
+  archiveServiceRoot,
+  externalServiceRootOf,
+  isArchivedAgency,
+} from '@/services/oecd-http/external-service-root.js';
 import {
   decodeUpstream,
   fetchOecd,
@@ -23,17 +27,24 @@ import {
   sdmxRecords,
 } from '@/services/oecd-http/oecd-http.js';
 import { isBudgetExpiry, UpstreamBudget } from '@/services/oecd-http/upstream-budget.js';
+import { foldText } from '@/utils/fold-text.js';
 import { htmlToMarkdown, isHttpUrl, stripHtml } from './dataflow-description.js';
 import { sdmxVersion } from './dataflow-version.js';
 import { type LoadedResponse, ResponseCache } from './response-cache.js';
 import type {
+  OecdCategoryTree,
   OecdCode,
   OecdDataflow,
   OecdDataStructure,
   OecdDefaultSelection,
   OecdDimension,
   OecdExternalResource,
+  OecdFlowCategorisations,
+  OecdRelatedDataflow,
+  OecdRelatedDataLink,
   OecdTimeDimension,
+  OecdTopic,
+  OecdTopicsIndex,
 } from './types.js';
 
 /** Outcome of reading a dataflow's published editions catalog. */
@@ -46,7 +57,21 @@ export type DataLastUpdatedOutcome =
   | { readonly kind: 'absent' }
   | { readonly kind: 'failed' };
 
+/** Outcome of resolving a dataflow's `RELATED_DATA` companion links. */
+export type RelatedDataflowsOutcome =
+  | { readonly kind: 'read'; readonly related: OecdRelatedDataflow[] }
+  | { readonly kind: 'degraded'; readonly related: OecdRelatedDataflow[] };
+
 const STRUCTURE_ACCEPT = 'application/vnd.sdmx.structure+json;version=1.0';
+const STRUCTURE_V2_ACCEPT = 'application/vnd.sdmx.structure+json;version=2.0';
+
+/**
+ * Notice attached across every flow_ref surface when a dataflow is served from
+ * OECD's archive service (`/archive/rest`). Plain prose with no Markdown
+ * metacharacters so it renders identically raw or through `renderNoticeMarkdown`.
+ */
+export const ARCHIVED_DATAFLOW_NOTICE =
+  'This is an archived OECD dataflow that OECD no longer updates.';
 
 /**
  * Allowed characters in SDMX identifier path segments (agencyId, dsdId, dfId).
@@ -61,6 +86,23 @@ const STRUCTURE_ACCEPT = 'application/vnd.sdmx.structure+json;version=1.0';
  * endpoint it was addressed to.
  */
 const SDMX_ID_SAFE = /^[A-Za-z0-9][A-Za-z0-9._-]*$/;
+
+/** True when `id` is a safe single SDMX identifier path segment. */
+export function isSafeSdmxId(id: string): boolean {
+  return SDMX_ID_SAFE.test(id);
+}
+
+/** Compare two dot-separated numeric SDMX versions segment by segment (`1.14 > 1.9`). */
+export function compareSdmxVersion(a: string, b: string): number {
+  const partsA = a.split('.');
+  const partsB = b.split('.');
+  const len = Math.max(partsA.length, partsB.length);
+  for (let i = 0; i < len; i++) {
+    const diff = Number(partsA[i] ?? '0') - Number(partsB[i] ?? '0');
+    if (diff !== 0) return diff;
+  }
+  return 0;
+}
 
 /**
  * Parse a flow ref into its parts.
@@ -153,17 +195,29 @@ function freshForMs(headers: Headers): number | undefined {
  * `fetchWithTimeout` gave it, and only a body that arrived whole and is not JSON
  * becomes `SerializationError`.
  */
-async function fetchStructureBody(url: string, window: RequestWindow): Promise<StructureBody> {
+async function fetchStructureBody(
+  url: string,
+  window: RequestWindow,
+  accept: string = STRUCTURE_ACCEPT,
+  allowNoContent = false,
+): Promise<StructureBody> {
   const res = await fetchOecd(
     url,
     {
-      accept: STRUCTURE_ACCEPT,
+      accept,
       // An unknown agency or dataflow is a caller mistake, not a server fault.
       expectedStatuses: [404],
       operation: 'oecdStructureFetch',
     },
     window,
   );
+  if (allowNoContent && res.status === 204) {
+    return {
+      bodyChars: 0,
+      freshForMs: freshForMs(res.headers),
+      payload: undefined,
+    };
+  }
   const text = await res.text();
   return {
     bodyChars: text.length,
@@ -174,6 +228,17 @@ async function fetchStructureBody(url: string, window: RequestWindow): Promise<S
 
 /** One structure endpoint to read through the service's response cache. */
 export interface StructureRead<T> {
+  /**
+   * Optional SDMX `Accept` media type header; defaults to `STRUCTURE_ACCEPT`.
+   * Part of the cache key so reads to the same URL with different media types
+   * never collide.
+   */
+  accept?: string | undefined;
+  /**
+   * When `true`, an HTTP `204 No Content` skips JSON body parsing and passes
+   * `undefined` to `decode` with `bodyChars: 0` and response cache headers.
+   */
+  allowNoContent?: boolean | undefined;
   /**
    * `retry` gives the read its retries on a transient failure, the default for
    * a structure read; `once` sends a single attempt at `OECD_TIMEOUT_MS`, for a
@@ -189,7 +254,7 @@ export interface StructureRead<T> {
   decode: (payload: unknown) => T;
   /** What the caller reports when the read fails; the upstream failure stays its cause, code and data intact. */
   failureMessage: string;
-  /** The request URL, service root included. One URL is always decoded the same way. */
+  /** The request URL, service root included. One URL + accept is always decoded the same way. */
   url: string;
 }
 
@@ -206,7 +271,10 @@ async function loadStructure<T>(
   signal: AbortSignal,
 ): Promise<LoadedResponse<T>> {
   const budget = new UpstreamBudget(signal);
-  const attempt = (window: RequestWindow) => fetchStructureBody(read.url, window);
+  const accept = read.accept ?? STRUCTURE_ACCEPT;
+  const allowNoContent = read.allowNoContent ?? false;
+  const attempt = (window: RequestWindow) =>
+    fetchStructureBody(read.url, window, accept, allowNoContent);
   const body =
     read.attempts === 'retry'
       ? await budget.retry(attempt, STRUCTURE_RETRIES)
@@ -252,9 +320,9 @@ function structureRoutes(
   };
 }
 
-/** The cache key of a structure read: one URL, decoded one way. */
-function structureCacheKey(url: string): string {
-  return `${STRUCTURE_ACCEPT}\n${url}`;
+/** The cache key of a structure read: one media type + URL, decoded one way. */
+function structureCacheKey(url: string, accept: string = STRUCTURE_ACCEPT): string {
+  return `${accept}\n${url}`;
 }
 
 /**
@@ -324,11 +392,13 @@ let _instance: OecdStructureService | undefined;
  * a URL answers every caller alike.
  */
 export class OecdStructureService {
+  private readonly archiveUrl: string;
   private readonly baseUrl: string;
   readonly #cache = new ResponseCache();
 
   constructor(baseUrl: string) {
     this.baseUrl = baseUrl;
+    this.archiveUrl = archiveServiceRoot(baseUrl);
   }
 
   /**
@@ -347,7 +417,9 @@ export class OecdStructureService {
    */
   readStructure<T>(budget: UpstreamBudget, read: StructureRead<T>): Promise<T> {
     return this.#cache
-      .get(structureCacheKey(read.url), budget, (signal) => loadStructure(read, signal))
+      .get(structureCacheKey(read.url, read.accept), budget, (signal) =>
+        loadStructure(read, signal),
+      )
       .catch((err: unknown) => {
         // A lone read reports its budget running out as `budget.once` does, so
         // a best-effort caller can still tell the expiry apart (`isBudgetExpiry`).
@@ -356,9 +428,51 @@ export class OecdStructureService {
       });
   }
 
+  /** Peek a warm cached structure response by URL and optional media type. Issues no requests. */
+  peekStructure<T>(url: string, accept?: string): T | undefined {
+    return this.#cache.peek<T>(structureCacheKey(url, accept));
+  }
+
+  /**
+   * Peek the warm cached dataflow catalog for all agencies or one `agencyId`,
+   * returning `undefined` when cold, expired, or unsafe. Issues no requests.
+   */
+  peekCachedDataflows(agencyId?: string): OecdDataflow[] | undefined {
+    if (agencyId !== undefined && !SDMX_ID_SAFE.test(agencyId)) return;
+    if (agencyId !== undefined && isArchivedAgency(agencyId)) {
+      return this.peekCachedArchivedDataflows();
+    }
+    return this.#cache.peek<OecdDataflow[]>(structureCacheKey(this.dataflowsUrl(agencyId)));
+  }
+
+  /**
+   * Peek the warm cached OECD archived dataflow catalog, returning `undefined`
+   * when cold or expired. Issues no requests.
+   */
+  peekCachedArchivedDataflows(): OecdDataflow[] | undefined {
+    return this.#cache.peek<OecdDataflow[]>(structureCacheKey(this.archivedDataflowsUrl()));
+  }
+
+  /**
+   * Fetch all archived OECD dataflows from `/archive/rest/dataflow/OECD/all/latest`,
+   * tagging each entry `archived: true` and reusing `ResponseCache`.
+   */
+  fetchArchivedDataflows(
+    budget: UpstreamBudget,
+    attempts: 'once' | 'retry' = 'retry',
+  ): Promise<OecdDataflow[]> {
+    return this.readStructure(budget, {
+      attempts,
+      decode: (payload) => parseDataflows(payload, true),
+      failureMessage: 'Failed to fetch OECD archived dataflows',
+      url: this.archivedDataflowsUrl(),
+    });
+  }
+
   /**
    * Fetch all dataflows, optionally filtered by agency.
-   * Uses `GET /dataflow/{agencyID}` or `GET /dataflow` for all agencies.
+   * Uses `GET /dataflow/{agencyID}` or `GET /dataflow` for all agencies, and
+   * routes agency `OECD` (case-insensitive) to `/archive/rest/dataflow/OECD/all/latest`.
    */
   fetchDataflows(budget: UpstreamBudget, agencyId?: string): Promise<OecdDataflow[]> {
     // agencyId comes straight from caller input. A value outside the SDMX
@@ -367,12 +481,23 @@ export class OecdStructureService {
     if (agencyId !== undefined && !SDMX_ID_SAFE.test(agencyId)) {
       return Promise.reject(notFound(`Invalid agency identifier: ${agencyId}`, { agencyId }));
     }
+    if (agencyId !== undefined && isArchivedAgency(agencyId)) {
+      return this.fetchArchivedDataflows(budget, 'retry');
+    }
     return this.readStructure(budget, {
       attempts: 'retry',
-      decode: parseDataflows,
+      decode: (payload) => parseDataflows(payload, false),
       failureMessage: `Failed to fetch OECD dataflows${agencyId ? ` for agency ${agencyId}` : ''}`,
-      url: agencyId ? `${this.baseUrl}/dataflow/${agencyId}` : `${this.baseUrl}/dataflow`,
+      url: this.dataflowsUrl(agencyId),
     });
+  }
+
+  private archivedDataflowsUrl(): string {
+    return `${this.archiveUrl}/dataflow/OECD/all/latest`;
+  }
+
+  private dataflowsUrl(agencyId?: string): string {
+    return agencyId ? `${this.baseUrl}/dataflow/${agencyId}` : `${this.baseUrl}/dataflow`;
   }
 
   /**
@@ -432,10 +557,13 @@ export class OecdStructureService {
   async fetchDataflowVersions(
     budget: UpstreamBudget,
     flowRef: string,
-    root: string = this.baseUrl,
+    root?: string,
   ): Promise<DataflowVersionsOutcome> {
     const parts = parseFlowRef(flowRef);
     if (!parts) throw new Error(`Invalid flow_ref format: ${flowRef}`);
+    const archived = isArchivedAgency(parts.agencyId);
+    const resolvedRoot = root ?? (archived ? this.archiveUrl : this.baseUrl);
+    const requestAgency = archived ? 'OECD' : parts.agencyId;
     const flowId = dataflowIdOf(parts);
     const expectedAgency = parts.agencyId.toLowerCase();
     const expectedFlowId = flowId.toLowerCase();
@@ -460,7 +588,7 @@ export class OecdStructureService {
           return [...found];
         },
         failureMessage: `Failed to fetch OECD dataflow editions for ${formatFlowRef(parts)}`,
-        url: `${root}/dataflow/${parts.agencyId}/${flowId}/all`,
+        url: `${resolvedRoot}/dataflow/${requestAgency}/${flowId}/all`,
       });
       return { kind: 'read', versions };
     } catch (err) {
@@ -478,13 +606,16 @@ export class OecdStructureService {
     budget: UpstreamBudget,
     flowRef: string,
     version: string,
-    root: string = this.baseUrl,
+    root?: string,
   ): Promise<DataLastUpdatedOutcome> {
     const parts = parseFlowRef(flowRef);
     if (!parts) throw new Error(`Invalid flow_ref format: ${flowRef}`);
     if (sdmxVersion(version) === undefined) {
       throw new Error(`Invalid dataflow version: ${version}`);
     }
+    const archived = isArchivedAgency(parts.agencyId);
+    const resolvedRoot = root ?? (archived ? this.archiveUrl : this.baseUrl);
+    const requestAgency = archived ? 'OECD' : parts.agencyId;
     const encodedFlowId = dataflowIdOf(parts).replaceAll('@', '%40');
     try {
       return await this.readStructure(budget, {
@@ -502,7 +633,7 @@ export class OecdStructureService {
           return { kind: 'absent' };
         },
         failureMessage: `Failed to fetch OECD content constraint for ${formatFlowRef(parts)} edition ${version}`,
-        url: `${root}/contentconstraint/${parts.agencyId}/CR_A_${encodedFlowId}/${version}?detail=allstubs`,
+        url: `${resolvedRoot}/contentconstraint/${requestAgency}/CR_A_${encodedFlowId}/${version}?detail=allstubs`,
       });
     } catch (err) {
       if (budget.signal?.aborted || !(err instanceof McpError)) throw err;
@@ -510,6 +641,181 @@ export class OecdStructureService {
       if (isDataflowNotFound(err)) return { kind: 'absent' };
       return { kind: 'failed' };
     }
+  }
+
+  /**
+   * Resolve companion `RELATED_DATA` links into `{ flowRef, name? }` entries in
+   * annotation order.
+   *
+   * Peeks the warm dataflow catalog cache first (zero requests when warm for
+   * all agencies or for each explicit agency); only unresolved links trigger
+   * one best-effort SDMX v2 stub read (`?detail=allstubs`) against `baseUrl`.
+   * On failure or budget timeout, explicit-agency links survive without `name`,
+   * unresolved bare-`,` links are omitted, and `kind: 'degraded'` is returned.
+   * Caller abort propagates.
+   */
+  async resolveRelatedDataflows(
+    budget: UpstreamBudget,
+    flowRef: string,
+    rawLinks: readonly OecdRelatedDataLink[],
+  ): Promise<RelatedDataflowsOutcome> {
+    const filtered = filterRelatedDataLinks(flowRef, rawLinks);
+    if (filtered.length === 0) return { kind: 'read', related: [] };
+
+    const selfRefLower = flowRef.toLowerCase();
+    const resolvedByIndex = new Map<number, OecdRelatedDataflow>();
+
+    // Tier 1: peek warm catalog caches (0 upstream requests).
+    const allCatalog = this.peekCachedDataflows();
+    if (allCatalog) {
+      const byRefLower = new Map<string, OecdDataflow>();
+      const byIdLower = new Map<string, OecdDataflow[]>();
+      for (const df of allCatalog) {
+        const refLower = df.flowRef.toLowerCase();
+        if (!byRefLower.has(refLower)) byRefLower.set(refLower, df);
+        const rawId = rawFlowIdOf(df.flowRef).toLowerCase();
+        const bucket = byIdLower.get(rawId);
+        if (bucket) bucket.push(df);
+        else byIdLower.set(rawId, [df]);
+      }
+      for (const [index, link] of filtered.entries()) {
+        const hit =
+          link.agencyId !== undefined
+            ? byRefLower.get(`${link.agencyId},${link.id}`.toLowerCase())
+            : byIdLower
+                .get(link.id.toLowerCase())
+                ?.find((df) => df.flowRef.toLowerCase() !== selfRefLower);
+        if (hit) resolvedByIndex.set(index, { flowRef: hit.flowRef, name: hit.name });
+      }
+    }
+
+    // Also peek per-agency cached catalogs for still-unresolved explicit-agency links.
+    const agencyCaches = new Map<string, Map<string, OecdDataflow> | null>();
+    for (const [index, link] of filtered.entries()) {
+      if (resolvedByIndex.has(index) || link.agencyId === undefined) continue;
+      const agencyKey = link.agencyId.toLowerCase();
+      let byRefLower = agencyCaches.get(agencyKey);
+      if (byRefLower === undefined) {
+        const cached = this.peekCachedDataflows(link.agencyId);
+        if (cached) {
+          byRefLower = new Map(cached.map((df) => [df.flowRef.toLowerCase(), df] as const));
+        } else {
+          byRefLower = null;
+        }
+        agencyCaches.set(agencyKey, byRefLower);
+      }
+      const hit = byRefLower?.get(`${link.agencyId},${link.id}`.toLowerCase());
+      if (hit) resolvedByIndex.set(index, { flowRef: hit.flowRef, name: hit.name });
+    }
+
+    const unresolved: Array<{ index: number; link: OecdRelatedDataLink }> = [];
+    for (const [index, link] of filtered.entries()) {
+      if (!resolvedByIndex.has(index)) unresolved.push({ index, link });
+    }
+
+    // Tier 2: ONE best-effort SDMX v2 stub read per target root (public baseUrl
+    // for active/wildcard links, archiveUrl for explicit OECD links).
+    let degraded = false;
+    if (unresolved.length > 0) {
+      const archivedUnresolved = unresolved.filter(
+        ({ link }) => link.agencyId !== undefined && isArchivedAgency(link.agencyId),
+      );
+      const publicUnresolved = unresolved.filter(
+        ({ link }) => link.agencyId === undefined || !isArchivedAgency(link.agencyId),
+      );
+
+      const resolveStubBucket = async (
+        bucket: Array<{ index: number; link: OecdRelatedDataLink }>,
+        root: string,
+        forceAgency?: string,
+      ): Promise<void> => {
+        if (bucket.length === 0) return;
+        const firstAgency = bucket[0]?.link.agencyId;
+        const sameExplicitAgency =
+          firstAgency !== undefined &&
+          bucket.every(
+            ({ link }) =>
+              link.agencyId !== undefined &&
+              link.agencyId.toLowerCase() === firstAgency.toLowerCase(),
+          );
+        const agencySegment = forceAgency ?? (sameExplicitAgency ? firstAgency : '*');
+        const seenIds = new Set<string>();
+        const requestIds: string[] = [];
+        for (const { link } of bucket) {
+          const idLower = link.id.toLowerCase();
+          if (seenIds.has(idLower)) continue;
+          seenIds.add(idLower);
+          requestIds.push(link.id);
+        }
+        const stubUrl = `${root}/v2/structure/dataflow/${agencySegment}/${requestIds.join(',')}/latest?detail=allstubs`;
+
+        try {
+          const stubs = await this.readStructure(budget, {
+            accept: STRUCTURE_V2_ACCEPT,
+            attempts: 'once',
+            decode: parseRelatedDataflowStubs,
+            failureMessage: `Failed to fetch related OECD dataflow stubs for ${flowRef}`,
+            url: stubUrl,
+          });
+
+          const byRefLower = new Map<string, RelatedDataflowStub>();
+          const byIdLower = new Map<string, RelatedDataflowStub[]>();
+          for (const stub of stubs) {
+            const refLower = stub.flowRef.toLowerCase();
+            byRefLower.set(refLower, stub);
+            const rawId = rawFlowIdOf(stub.flowRef).toLowerCase();
+            const entries = byIdLower.get(rawId);
+            if (entries) entries.push(stub);
+            else byIdLower.set(rawId, [stub]);
+          }
+
+          for (const { index, link } of bucket) {
+            const hit =
+              link.agencyId !== undefined
+                ? byRefLower.get(`${link.agencyId},${link.id}`.toLowerCase())
+                : byIdLower
+                    .get(link.id.toLowerCase())
+                    ?.find((stub) => stub.flowRef.toLowerCase() !== selfRefLower);
+            if (hit) {
+              resolvedByIndex.set(index, {
+                flowRef: hit.flowRef,
+                ...(hit.name !== undefined ? { name: hit.name } : {}),
+              });
+            } else if (link.agencyId !== undefined) {
+              resolvedByIndex.set(index, { flowRef: `${link.agencyId},${link.id}` });
+            }
+          }
+        } catch (err) {
+          if (budget.signal?.aborted || !(err instanceof McpError)) throw err;
+          if (err.code === JsonRpcErrorCode.RequestCancelled) throw err;
+          degraded = true;
+          for (const { index, link } of bucket) {
+            if (link.agencyId !== undefined) {
+              resolvedByIndex.set(index, { flowRef: `${link.agencyId},${link.id}` });
+            }
+          }
+        }
+      };
+
+      await Promise.all([
+        resolveStubBucket(publicUnresolved, this.baseUrl),
+        resolveStubBucket(archivedUnresolved, this.archiveUrl, 'OECD'),
+      ]);
+    }
+
+    // Reconstruct in original annotation order, stripping any self-link and deduplicating.
+    const seenResolved = new Set<string>();
+    const related: OecdRelatedDataflow[] = [];
+    for (let i = 0; i < filtered.length; i++) {
+      const entry = resolvedByIndex.get(i);
+      if (!entry) continue;
+      const refLower = entry.flowRef.toLowerCase();
+      if (refLower === selfRefLower || seenResolved.has(refLower)) continue;
+      seenResolved.add(refLower);
+      related.push(entry);
+    }
+
+    return { kind: degraded ? 'degraded' : 'read', related };
   }
 
   /**
@@ -526,6 +832,8 @@ export class OecdStructureService {
     flowRef: string,
     version?: string,
   ): Promise<{
+    archived?: true;
+    canonicalFlowRef?: string;
     dimensionCount: number;
     dimensionIds: string[];
     dataRoot: string;
@@ -536,6 +844,10 @@ export class OecdStructureService {
       throw notFound(`Dataflow ${flowRef} returned no dimensions`, { flowRef });
     }
     return {
+      ...(structure.archived ? { archived: true as const } : {}),
+      ...(structure.canonicalFlowRef !== undefined
+        ? { canonicalFlowRef: structure.canonicalFlowRef }
+        : {}),
       dimensionCount: structure.dimensions.length,
       dimensionIds: structure.dimensions.map((dimension) => dimension.id),
       dataRoot: structure.dataRoot,
@@ -561,7 +873,10 @@ export class OecdStructureService {
     if (version !== undefined && sdmxVersion(version) === undefined) {
       throw new Error(`Invalid dataflow version: ${version}`);
     }
-    const configured = structureRoutes(this.baseUrl, parts, version);
+    const archived = isArchivedAgency(parts.agencyId);
+    const root = archived ? this.archiveUrl : this.baseUrl;
+    const requestParts = archived ? { ...parts, agencyId: 'OECD' } : parts;
+    const configured = structureRoutes(root, requestParts, version);
     const reference = await this.readDataStructure(
       budget,
       configured.reference,
@@ -570,16 +885,16 @@ export class OecdStructureService {
     ).catch(async (err: unknown) => {
       if (version === undefined) throw err;
       swallowNotFound(err);
-      // Older editions may be absent from the public catalog entirely. Its
-      // latest entry can establish a root, but cannot answer this edition.
-      const latest = structureRoutes(this.baseUrl, parts);
+      // Older editions may be absent from the catalog entirely. Its latest
+      // entry can establish a root, but cannot answer this edition.
+      const latest = structureRoutes(root, requestParts);
       const current = await this.readDataStructure(
         budget,
         latest.reference,
         normalizedFlowRef,
       ).catch(swallowNotFound);
       if (current?.kind === 'delegated') return current;
-      throw await this.missingEdition(budget, normalizedFlowRef, version, this.baseUrl);
+      throw await this.missingEdition(budget, normalizedFlowRef, version, root);
     });
 
     /**
@@ -588,11 +903,11 @@ export class OecdStructureService {
      * entries — so the labels for this structure have to be read back from
      * whichever root defined it.
      */
-    let serviceRoot = this.baseUrl;
+    let serviceRoot = root;
     let parsed = reference.kind === 'structure' ? reference.parsed : undefined;
 
     if (!parsed && reference.kind === 'delegated') {
-      parsed = this.cachedDataStructure(reference.root, parts, version);
+      parsed = this.cachedDataStructure(reference.root, requestParts, version);
       if (parsed) serviceRoot = reference.root;
     }
 
@@ -609,7 +924,7 @@ export class OecdStructureService {
       // No delegation to follow means the ref genuinely resolves nowhere.
       if (reference.kind !== 'delegated') {
         if (version !== undefined) {
-          throw await this.missingEdition(budget, normalizedFlowRef, version, this.baseUrl);
+          throw await this.missingEdition(budget, normalizedFlowRef, version, root);
         }
         throw notFound(`DataStructure not found for ${normalizedFlowRef}`, {
           flowRef: normalizedFlowRef,
@@ -618,7 +933,7 @@ export class OecdStructureService {
       parsed = await this.loadDelegatedDataStructure(
         budget,
         reference.root,
-        parts,
+        requestParts,
         normalizedFlowRef,
         version,
       );
@@ -646,6 +961,10 @@ export class OecdStructureService {
       meta.canonicalFlowRef.toLowerCase() === normalizedFlowRef.toLowerCase()
         ? meta.canonicalFlowRef
         : undefined;
+    const rawRelated = parsed.meta?.relatedData ?? fallbackMeta?.relatedData;
+    const relatedData = rawRelated
+      ? filterRelatedDataLinks(canonicalFlowRef ?? normalizedFlowRef, rawRelated)
+      : undefined;
     const defaultSelection =
       meta?.defaultAnnotation === undefined
         ? undefined
@@ -660,6 +979,7 @@ export class OecdStructureService {
       structure: {
         ...parsed.structure,
         agencyId: parts.agencyId,
+        ...(archived ? { archived: true as const } : {}),
         ...(canonicalFlowRef !== undefined ? { canonicalFlowRef } : {}),
         dataRoot: reference.kind === 'delegated' ? reference.root : serviceRoot,
         ...(defaultSelection !== undefined ? { defaultSelection } : {}),
@@ -667,6 +987,7 @@ export class OecdStructureService {
         serviceRoot,
         ...(meta?.name !== undefined ? { name: meta.name } : {}),
         ...(meta?.description !== undefined ? { description: meta.description } : {}),
+        ...(relatedData && relatedData.length > 0 ? { relatedData } : {}),
         ...(meta?.resources !== undefined ? { resources: meta.resources } : {}),
         ...(edition === undefined ? {} : { version: edition }),
       },
@@ -831,6 +1152,64 @@ export class OecdStructureService {
       failureMessage: 'Failed to fetch the OECD agency scheme',
       url: `${this.baseUrl}/agencyscheme/OECD`,
     });
+  }
+
+  /**
+   * Fetch the recursive `OECD:OECDCS1` topic hierarchy through `ResponseCache`.
+   * Uses `GET /categoryscheme/OECD/OECDCS1`.
+   */
+  fetchCategoryScheme(
+    budget: UpstreamBudget,
+    attempts: 'once' | 'retry' = 'retry',
+  ): Promise<OecdCategoryTree> {
+    return this.readStructure(budget, {
+      attempts,
+      decode: parseCategoryScheme,
+      failureMessage: 'Failed to fetch the OECD category scheme',
+      url: `${this.baseUrl}/categoryscheme/OECD/OECDCS1`,
+    });
+  }
+
+  /**
+   * Fetch all OECD categorisations filtered to `Dataflow` sources targeting
+   * `OECD:OECDCS1`, indexed by `flowRef` and numeric edition through `ResponseCache`.
+   * Uses `GET /categorisation/all`.
+   */
+  fetchCategorisations(
+    budget: UpstreamBudget,
+    attempts: 'once' | 'retry' = 'retry',
+  ): Promise<OecdFlowCategorisations> {
+    return this.readStructure(budget, {
+      attempts,
+      decode: parseCategorisations,
+      failureMessage: 'Failed to fetch OECD categorisations',
+      url: `${this.baseUrl}/categorisation/all`,
+    });
+  }
+
+  /**
+   * Concurrently fetch `OECD:OECDCS1` and `categorisation/all` through
+   * `ResponseCache` and return a combined version-resolved topics index.
+   * Cancels the sibling read immediately if either half fails.
+   */
+  async fetchTopicsIndex(
+    budget: UpstreamBudget,
+    attempts: 'once' | 'retry' = 'retry',
+  ): Promise<OecdTopicsIndex> {
+    const sibling = new AbortController();
+    const signal = budget.signal
+      ? AbortSignal.any([budget.signal, sibling.signal])
+      : sibling.signal;
+    const shared = new UpstreamBudget(signal, budget.remainingMs());
+    const cancelSibling = (err: unknown): never => {
+      sibling.abort();
+      throw err;
+    };
+    const [tree, categorisations] = await Promise.all([
+      this.fetchCategoryScheme(shared, attempts).catch(cancelSibling),
+      this.fetchCategorisations(shared, attempts).catch(cancelSibling),
+    ]);
+    return buildTopicsIndex(tree, categorisations);
   }
 
   /**
@@ -1092,7 +1471,7 @@ function dsdIdFromStructureUrn(urn: string): string | undefined {
   return paren >= 0 ? dsdPart.slice(0, paren) : dsdPart;
 }
 
-function parseDataflows(data: unknown): OecdDataflow[] {
+function parseDataflows(data: unknown, archived = false): OecdDataflow[] {
   const structures = sdmxRecord(sdmxRecord(data, 'response').data, 'data');
   const rawFlows = sdmxRecords(structures.dataflows, 'dataflows');
 
@@ -1126,14 +1505,17 @@ function parseDataflows(data: unknown): OecdDataflow[] {
     // rendering both work on the same value.
     const rawDescription = localizedString(f.description);
     const description = rawDescription ? stripHtml(rawDescription) : undefined;
+    const version = sdmxVersion(f.version);
 
     return {
       flowRef,
       agencyId,
+      ...(archived ? { archived: true as const } : {}),
       flowId,
       dsdId,
       name: String(name),
       ...(description ? { description } : {}),
+      ...(version !== undefined ? { version } : {}),
     };
   });
 }
@@ -1144,8 +1526,112 @@ interface DataflowMeta {
   defaultAnnotation?: string | undefined;
   description?: string | undefined;
   name?: string | undefined;
+  relatedData?: OecdRelatedDataLink[] | undefined;
   resources?: OecdExternalResource[] | undefined;
   version?: string;
+}
+
+const RELATED_DATA_PATH = /^v2\/structure\/dataflow\/([^/]+)\/([^/]+)\/latest$/i;
+
+/** Extract the raw dataflow ID segment after the first comma of a `flowRef`. */
+function rawFlowIdOf(flowRef: string): string {
+  const commaIdx = flowRef.indexOf(',');
+  return commaIdx >= 0 ? flowRef.slice(commaIdx + 1) : flowRef;
+}
+
+/**
+ * Parse `RELATED_DATA` annotations matching `V2/structure/dataflow/{agency|,}/{ids}/latest`
+ * (case-insensitive `V2/`), ignoring `categoryscheme/...` topic links and invalid segments.
+ */
+function parseRelatedData(annotations: unknown): OecdRelatedDataLink[] | undefined {
+  if (!Array.isArray(annotations)) return;
+  const links: OecdRelatedDataLink[] = [];
+  for (const entry of annotations) {
+    if (!entry || typeof entry !== 'object') continue;
+    const record = entry as Record<string, unknown>;
+    if (record.type !== 'RELATED_DATA') continue;
+    const raw = typeof record.title === 'string' ? record.title.trim() : '';
+    if (!raw) continue;
+    const match = RELATED_DATA_PATH.exec(raw);
+    if (!match) continue;
+    const agencyRaw = match[1]?.trim() ?? '';
+    const idsRaw = match[2] ?? '';
+    const isWildcard = agencyRaw === ',';
+    if (!isWildcard && !SDMX_ID_SAFE.test(agencyRaw)) continue;
+    const agencyId = isWildcard ? undefined : agencyRaw;
+    for (const rawId of idsRaw.split(',')) {
+      const id = rawId.trim();
+      if (!id) continue;
+      const candidate = `${agencyId ?? 'X'},${id}`;
+      const parsed = parseFlowRef(candidate);
+      if (!parsed || formatFlowRef(parsed) !== candidate) continue;
+      links.push({ ...(agencyId !== undefined ? { agencyId } : {}), id });
+    }
+  }
+  return links.length > 0 ? links : undefined;
+}
+
+/**
+ * Strip self-links (case-insensitive against resolved `flowRef`) and deduplicate
+ * `RELATED_DATA` targets while preserving annotation order.
+ */
+function filterRelatedDataLinks(
+  flowRef: string,
+  rawLinks: readonly OecdRelatedDataLink[],
+): OecdRelatedDataLink[] {
+  const selfRefLower = flowRef.toLowerCase();
+  const selfIdLower = rawFlowIdOf(flowRef).toLowerCase();
+  const seen = new Set<string>();
+  const result: OecdRelatedDataLink[] = [];
+  for (const link of rawLinks) {
+    if (link.agencyId !== undefined) {
+      if (`${link.agencyId},${link.id}`.toLowerCase() === selfRefLower) continue;
+    } else if (link.id.toLowerCase() === selfIdLower) {
+      continue;
+    }
+    const dedupKey = `${link.agencyId?.toLowerCase() ?? ''}\0${link.id.toLowerCase()}`;
+    if (seen.has(dedupKey)) continue;
+    seen.add(dedupKey);
+    result.push(link);
+  }
+  return result;
+}
+
+interface RelatedDataflowStub {
+  flowRef: string;
+  name?: string | undefined;
+  version?: string | undefined;
+}
+
+/** Parse an SDMX v2 `dataflow/.../latest?detail=allstubs` response into validated stub entries. */
+function parseRelatedDataflowStubs(payload: unknown): RelatedDataflowStub[] {
+  const structures = sdmxRecord(sdmxRecord(payload, 'response').data, 'data');
+  const rawFlows =
+    structures.dataflows === undefined ? [] : sdmxRecords(structures.dataflows, 'dataflows');
+  const byRefLower = new Map<string, RelatedDataflowStub>();
+  for (const f of rawFlows) {
+    const agencyId = typeof f.agencyID === 'string' ? f.agencyID.trim() : '';
+    const id = typeof f.id === 'string' ? f.id.trim() : '';
+    const parsed = parseFlowRef(`${agencyId},${id}`);
+    if (!parsed) continue;
+    const flowRef = formatFlowRef(parsed);
+    const name = nonEmptyLocalizedString(f.name, f.names);
+    const version = sdmxVersion(f.version);
+    const refLower = flowRef.toLowerCase();
+    const existing = byRefLower.get(refLower);
+    if (
+      !existing ||
+      (version !== undefined &&
+        (existing.version === undefined || compareSdmxVersion(version, existing.version) > 0))
+    ) {
+      byRefLower.set(refLower, {
+        flowRef,
+        ...(name !== undefined ? { name } : {}),
+        ...(version !== undefined ? { version } : {}),
+      });
+    }
+  }
+  return [...byRefLower.values()];
 }
 
 const DEFAULT_CODE_LIST = /^[A-Za-z0-9_-]+(?:\+[A-Za-z0-9_-]+)*$/;
@@ -1272,7 +1758,7 @@ function parseExternalResources(annotations: unknown): OecdExternalResource[] | 
   return resources.length > 0 ? resources : undefined;
 }
 
-/** Extract `name`, full Markdown `description`, `EXT_RESOURCE` links, `DEFAULT`, and canonical ref from `data.dataflows[0]`. */
+/** Extract `name`, full Markdown `description`, `EXT_RESOURCE`, `RELATED_DATA`, `DEFAULT`, and canonical ref from `data.dataflows[0]`. */
 function parseDataflowMeta(record: Record<string, unknown>): DataflowMeta | undefined {
   const name = nonEmptyLocalizedString(record.name, record.names);
 
@@ -1280,6 +1766,7 @@ function parseDataflowMeta(record: Record<string, unknown>): DataflowMeta | unde
   const description = (rawDesc ? htmlToMarkdown(rawDesc) : '') || undefined;
 
   const resources = parseExternalResources(record.annotations);
+  const relatedData = parseRelatedData(record.annotations);
   const defaultAnnotation = parseDefaultAnnotation(record.annotations);
   const version = sdmxVersion(record.version);
 
@@ -1297,6 +1784,7 @@ function parseDataflowMeta(record: Record<string, unknown>): DataflowMeta | unde
     defaultAnnotation === undefined &&
     name === undefined &&
     description === undefined &&
+    relatedData === undefined &&
     resources === undefined &&
     version === undefined
   )
@@ -1306,6 +1794,7 @@ function parseDataflowMeta(record: Record<string, unknown>): DataflowMeta | unde
     ...(defaultAnnotation !== undefined ? { defaultAnnotation } : {}),
     ...(name !== undefined ? { name } : {}),
     ...(description !== undefined ? { description } : {}),
+    ...(relatedData !== undefined ? { relatedData } : {}),
     ...(resources !== undefined ? { resources } : {}),
     ...(version === undefined ? {} : { version }),
   };
@@ -1334,6 +1823,7 @@ interface ParsedDataStructure {
     | 'description'
     | 'flowRef'
     | 'name'
+    | 'relatedData'
     | 'resources'
     | 'serviceRoot'
   >;
@@ -1537,6 +2027,163 @@ function parseAgencyScheme(data: unknown): Map<string, string> {
     if (id && name) names.set(id, name);
   }
   return names;
+}
+
+const DATAFLOW_SOURCE_URN =
+  /^urn:sdmx:org\.sdmx\.infomodel\.datastructure\.Dataflow=([^:]+):([^(]+)\((\d+(?:\.\d+)*)\)$/;
+const OECDCS1_TARGET_URN =
+  /^urn:sdmx:org\.sdmx\.infomodel\.categoryscheme\.Category=OECD:OECDCS1\([^)]+\)\.(.+)$/;
+
+/** Parse the recursive `OECD:OECDCS1` category hierarchy into indexed lookups. */
+function parseCategoryScheme(data: unknown): OecdCategoryTree {
+  const structures = sdmxRecord(sdmxRecord(data, 'response').data, 'data');
+  const schemes = sdmxRecords(structures.categorySchemes, 'categorySchemes');
+  const scheme = schemes.find((s) => s.id === 'OECDCS1') ?? schemes[0];
+
+  const topTopics: OecdTopic[] = [];
+  const byPath = new Map<string, OecdTopic>();
+  const byFoldedPath = new Map<string, OecdTopic>();
+  const byFoldedName = new Map<string, OecdTopic[]>();
+  const descendantsByPath = new Map<string, Set<string>>();
+
+  const visit = (rawCategories: unknown, prefix: string, depth: number): string[] => {
+    if (rawCategories === undefined) return [];
+    const categories = sdmxRecords(rawCategories, 'categories');
+    const collected: string[] = [];
+    for (const category of categories) {
+      const id = typeof category.id === 'string' ? category.id.trim() : '';
+      if (!id) continue;
+      const path = prefix ? `${prefix}.${id}` : id;
+      if (byPath.has(path)) continue;
+      const name = nonEmptyLocalizedString(category.name, category.names) ?? id;
+      const topic: OecdTopic = { path, name };
+      if (depth === 0) topTopics.push(topic);
+      byPath.set(path, topic);
+      byFoldedPath.set(foldText(path), topic);
+      const foldedName = foldText(name);
+      const sameName = byFoldedName.get(foldedName);
+      if (sameName) sameName.push(topic);
+      else byFoldedName.set(foldedName, [topic]);
+
+      const childPaths = visit(category.categories, path, depth + 1);
+      descendantsByPath.set(path, new Set([path, ...childPaths]));
+      collected.push(path, ...childPaths);
+    }
+    return collected;
+  };
+
+  if (scheme?.categories !== undefined) {
+    visit(scheme.categories, '', 0);
+  }
+
+  return {
+    byFoldedName,
+    byFoldedPath,
+    byPath,
+    descendantsByPath,
+    topTopics,
+  };
+}
+
+/**
+ * Parse `categorisation/all` entries targeting `OECD:OECDCS1` from `Dataflow`
+ * sources into `flowRef → version → paths[]`, ignoring non-matching artefacts.
+ */
+function parseCategorisations(data: unknown): OecdFlowCategorisations {
+  const structures = sdmxRecord(sdmxRecord(data, 'response').data, 'data');
+  const rawCategorisations = sdmxRecords(structures.categorisations, 'categorisations');
+  const byFlow = new Map<string, Map<string, Set<string>>>();
+
+  for (const entry of rawCategorisations) {
+    if (typeof entry.source !== 'string' || typeof entry.target !== 'string') continue;
+    const sourceMatch = DATAFLOW_SOURCE_URN.exec(entry.source);
+    const targetMatch = OECDCS1_TARGET_URN.exec(entry.target);
+    if (!sourceMatch || !targetMatch) continue;
+    const agencyId = sourceMatch[1];
+    const rawId = sourceMatch[2];
+    const version = sourceMatch[3];
+    const path = targetMatch[1];
+    if (!agencyId || !rawId || !version || !path) continue;
+    const flowRef = `${agencyId},${rawId}`;
+    let byVersion = byFlow.get(flowRef);
+    if (!byVersion) {
+      byVersion = new Map();
+      byFlow.set(flowRef, byVersion);
+    }
+    let paths = byVersion.get(version);
+    if (!paths) {
+      paths = new Set();
+      byVersion.set(version, paths);
+    }
+    paths.add(path);
+  }
+
+  const result = new Map<string, ReadonlyMap<string, readonly string[]>>();
+  for (const [flowRef, byVersion] of byFlow) {
+    const frozen = new Map<string, readonly string[]>();
+    for (const [version, paths] of byVersion) {
+      frozen.set(version, [...paths]);
+    }
+    result.set(flowRef, frozen);
+  }
+  return result;
+}
+
+/**
+ * Combine an `OECD:OECDCS1` tree with `categorisation/all` entries into a
+ * version-resolved topics index, dropping dangling paths and selecting each
+ * dataflow's exact catalog edition or else its highest numeric edition.
+ */
+export function buildTopicsIndex(
+  tree: OecdCategoryTree,
+  categorisations: OecdFlowCategorisations,
+): OecdTopicsIndex {
+  const resolvedByFlow = new Map<string, ReadonlyMap<string, readonly OecdTopic[]>>();
+  const resolvedByFlowLower = new Map<string, ReadonlyMap<string, readonly OecdTopic[]>>();
+
+  for (const [flowRef, byVersion] of categorisations) {
+    const validByVersion = new Map<string, readonly OecdTopic[]>();
+    for (const [version, paths] of byVersion) {
+      const topics: OecdTopic[] = [];
+      for (const path of paths) {
+        const node = tree.byPath.get(path);
+        if (node) topics.push(node);
+      }
+      if (topics.length > 0) {
+        topics.sort((a, b) => (a.path < b.path ? -1 : a.path > b.path ? 1 : 0));
+        validByVersion.set(version, topics);
+      }
+    }
+    if (validByVersion.size > 0) {
+      resolvedByFlow.set(flowRef, validByVersion);
+      const lower = flowRef.toLowerCase();
+      if (!resolvedByFlowLower.has(lower)) {
+        resolvedByFlowLower.set(lower, validByVersion);
+      }
+    }
+  }
+
+  return {
+    categorisations,
+    tree,
+    topicsFor(dataflow) {
+      const byVersion =
+        resolvedByFlow.get(dataflow.flowRef) ??
+        resolvedByFlowLower.get(dataflow.flowRef.toLowerCase());
+      if (!byVersion) return [];
+      if (dataflow.version !== undefined) {
+        const exact = byVersion.get(dataflow.version);
+        if (exact) return exact;
+      }
+      let bestVersion: string | undefined;
+      for (const version of byVersion.keys()) {
+        if (bestVersion === undefined || compareSdmxVersion(version, bestVersion) > 0) {
+          bestVersion = version;
+        }
+      }
+      return bestVersion === undefined ? [] : (byVersion.get(bestVersion) ?? []);
+    },
+  };
 }
 
 function parseCodelist(data: unknown): OecdCode[] {

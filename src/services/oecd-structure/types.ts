@@ -8,6 +8,12 @@ export interface OecdDataflow {
   /** Agency identifier — e.g. `OECD.SDD.NAD`. */
   agencyId: string;
   /**
+   * True for retired dataflows served from OECD's archive service
+   * (`/archive/rest`), which OECD no longer updates; omitted for active
+   * catalog dataflows.
+   */
+  archived?: true | undefined;
+  /**
    * Full abstract as plain text. OECD publishes it as HTML; tags and entities are
    * resolved at parse time. Absent for the dataflows OECD ships without one.
    */
@@ -25,6 +31,57 @@ export interface OecdDataflow {
   flowRef: string;
   /** Human-readable name. */
   name: string;
+  /**
+   * Published dataflow edition (e.g. `1.4`). Absent when OECD omits a numeric
+   * version on the catalog entry.
+   */
+  version?: string | undefined;
+}
+
+/** A single OECD topic node from the `OECD:OECDCS1` category scheme. */
+export interface OecdTopic {
+  /** Human-readable topic name — e.g. `Health status`. */
+  name: string;
+  /** Dotted category path from the scheme root — e.g. `HEA` or `HEA.HEA_STA`. */
+  path: string;
+}
+
+/**
+ * Parsed `OECD:OECDCS1` category hierarchy with exact/folded path lookup,
+ * folded name lookup (preserving repeated names), and recursive descendant sets.
+ */
+export interface OecdCategoryTree {
+  /** Lookup by folded category name; multiple topics can share one folded name. */
+  readonly byFoldedName: ReadonlyMap<string, readonly OecdTopic[]>;
+  /** Lookup by folded dotted path (e.g. `hea.hea_sta`). */
+  readonly byFoldedPath: ReadonlyMap<string, OecdTopic>;
+  /** Lookup by canonical dotted path (e.g. `HEA.HEA_STA`). */
+  readonly byPath: ReadonlyMap<string, OecdTopic>;
+  /** For each canonical path, the set containing that path and every recursive descendant path. */
+  readonly descendantsByPath: ReadonlyMap<string, ReadonlySet<string>>;
+  /** Top-level topics in scheme order (16 in `OECD:OECDCS1`). */
+  readonly topTopics: readonly OecdTopic[];
+}
+
+/**
+ * Categorisations from `categorisation/all`: `flowRef` (`{agencyID},{id}`) →
+ * numeric edition → deduplicated `OECD:OECDCS1` dotted category paths.
+ */
+export type OecdFlowCategorisations = ReadonlyMap<string, ReadonlyMap<string, readonly string[]>>;
+
+/** Combined `OECD:OECDCS1` tree and version-resolved categorisations for topic search and enrichment. */
+export interface OecdTopicsIndex {
+  /** Categorisations indexed by `flowRef` and numeric edition. */
+  readonly categorisations: OecdFlowCategorisations;
+  /**
+   * Resolve the `OECD:OECDCS1` topics for one catalog dataflow: uses the
+   * exact catalog `version` when categorized, else the highest numerically
+   * compared listed version (`1.14 > 1.9`), dropping dangling paths. Returns
+   * an empty array when uncategorized.
+   */
+  topicsFor(dataflow: Pick<OecdDataflow, 'flowRef' | 'version'>): readonly OecdTopic[];
+  /** Parsed `OECD:OECDCS1` category tree. */
+  readonly tree: OecdCategoryTree;
 }
 
 /** A dimension of a datastructure. */
@@ -67,6 +124,22 @@ export interface OecdExternalResource {
   url: string;
 }
 
+/** A parsed `RELATED_DATA` target before catalog or v2 stub resolution. */
+export interface OecdRelatedDataLink {
+  /** Explicit agency ID from the annotation, or absent for a bare `,` wildcard agency. */
+  agencyId?: string | undefined;
+  /** Validated dataflow ID (`{dsd_id}@{df_id}` or bare `{df_id}`), as published. */
+  id: string;
+}
+
+/** A companion dataflow linked from a dataflow's `RELATED_DATA` annotation. */
+export interface OecdRelatedDataflow {
+  /** Full flow reference — e.g. `OECD.CTP.TPS,DSD_REF_OECD@DF_REFSERIES_OECD`. */
+  flowRef: string;
+  /** Human-readable name. Absent only when best-effort resolution failed for an explicit-agency link. */
+  name?: string | undefined;
+}
+
 /** Default Data Explorer selection parsed from a dataflow's `DEFAULT` annotation. */
 export interface OecdDefaultSelection {
   /** Upper period bound from `TIME_PERIOD_END`, as published. */
@@ -90,6 +163,11 @@ export interface OecdDefaultSelection {
 /** Datastructure metadata for a dataflow, at the revision the dataflow references. */
 export interface OecdDataStructure {
   agencyId: string;
+  /**
+   * True when resolved from OECD's archive service (`/archive/rest`) for
+   * agency `OECD`; omitted for active and externally delegated dataflows.
+   */
+  archived?: true | undefined;
   /**
    * Canonical `{agencyID},{id}` from OECD's `data.dataflows[0]` when it matches
    * `flowRef` case-insensitively, so follow-up structure reads reuse cache
@@ -122,6 +200,12 @@ export interface OecdDataStructure {
   flowRef: string;
   /** Human-readable dataflow name. Absent when the upstream response carries no dataflow entry. */
   name?: string | undefined;
+  /**
+   * Non-self, deduplicated targets parsed from the dataflow's `RELATED_DATA`
+   * annotation(s), in annotation order, before catalog/stub resolution. Absent
+   * when none remain.
+   */
+  relatedData?: OecdRelatedDataLink[] | undefined;
   /**
    * Linked external resources from the dataflow's `EXT_RESOURCE` annotations
    * (`http:` / `https:` URLs only). Absent when the dataflow carries none.
