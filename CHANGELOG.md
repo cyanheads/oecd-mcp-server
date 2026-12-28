@@ -2,6 +2,10 @@
 
 All notable changes to this project. Each entry links to its full per-version file in [changelog/](changelog/).
 
+## [0.9.0](changelog/0.9.x/0.9.0.md) — 2026-12-28 · ⚠️ Breaking
+
+Add oecd_get_methodology for SDMX reference metadata, OECDCS1 topic and archived dataflow search, one-call dataset availability, related dataflows, staged query provenance, and tighter DuckDB SQL gating on mcp-ts-core 0.13.29.
+
 ## [0.8.2](changelog/0.8.x/0.8.2.md) — 2026-12-25
 
 Discover OECD default selections and data update dates, stage any query result for SQL on request, search by exact dataflow ID with tighter name ranking and Unicode folding, and handle text observations and SDMX edge cases.

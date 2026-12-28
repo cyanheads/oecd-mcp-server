@@ -1,6 +1,6 @@
 # oecd-mcp-server - Directory Structure
 
-Generated on: 2026-12-25 09:03:47
+Generated on: 2026-12-28 17:10:12
 
 ```text
 oecd-mcp-server/
@@ -32,6 +32,7 @@ oecd-mcp-server/
 │   ├── 0.6.x/
 │   ├── 0.7.x/
 │   ├── 0.8.x/
+│   ├── 0.9.x/
 │   └── template.md
 ├── docs/
 │   ├── design.md
@@ -140,7 +141,6 @@ oecd-mcp-server/
 │   ├── lint-mcp.ts
 │   ├── lint-packaging.ts
 │   ├── list-skills.ts
-│   ├── prune-musl-packages.ts
 │   ├── release-github.ts
 │   └── tree.ts
 ├── skills/
@@ -164,6 +164,7 @@ oecd-mcp-server/
 │   │       │   ├── dataframe-query.tool.ts
 │   │       │   ├── get-dataset-info.tool.ts
 │   │       │   ├── get-dimension-values.tool.ts
+│   │       │   ├── get-methodology.tool.ts
 │   │       │   ├── list-agencies.tool.ts
 │   │       │   ├── query-dataset.tool.ts
 │   │       │   └── search-datasets.tool.ts
@@ -182,10 +183,12 @@ oecd-mcp-server/
 │   │       ├── availability.ts
 │   │       ├── dataflow-description.ts
 │   │       ├── dataflow-version.ts
+│   │       ├── methodology.ts
 │   │       ├── oecd-structure-service.ts
 │   │       ├── response-cache.ts
 │   │       └── types.ts
 │   ├── utils/
+│   │   ├── code-span.ts
 │   │   ├── count-limit.ts
 │   │   ├── fold-text.ts
 │   │   ├── format-dataflow-description.ts
@@ -213,6 +216,7 @@ oecd-mcp-server/
 │   │   └── oecd-structure/
 │   │       ├── availability.test.ts
 │   │       ├── description-blocks.test.ts
+│   │       ├── methodology.test.ts
 │   │       ├── oecd-structure-service.test.ts
 │   │       └── response-cache.test.ts
 │   ├── tools/
@@ -221,12 +225,14 @@ oecd-mcp-server/
 │   │   ├── dataframe-query.tool.test.ts
 │   │   ├── get-dataset-info.tool.test.ts
 │   │   ├── get-dimension-values.tool.test.ts
+│   │   ├── get-methodology.tool.test.ts
 │   │   ├── list-agencies.tool.test.ts
 │   │   ├── markdown-formatting.test.ts
 │   │   ├── query-dataset-canvas.test.ts
 │   │   ├── query-dataset.tool.test.ts
 │   │   └── search-datasets.tool.test.ts
 │   ├── utils/
+│   │   ├── code-span.test.ts
 │   │   ├── count-limit.test.ts
 │   │   └── word-start-text.test.ts
 │   ├── error-contract-coherence.test.ts
