@@ -17,8 +17,9 @@ import { formatTable } from '@/utils/format-table.js';
 
 export const oecdListAgencies = tool('oecd_list_agencies', {
   description:
-    'List OECD SDMX agencies, the directorate each belongs to, and the number of dataflows each publishes. ' +
-    'Use to discover agency IDs before filtering oecd_search_datasets by department.',
+    'List active OECD SDMX agencies, the directorate each belongs to, and the number of active dataflows each publishes. ' +
+    'Use to discover agency IDs before filtering oecd_search_datasets by department. ' +
+    'OECD’s retired archived dataflows are not counted here — search them via oecd_search_datasets with include_archived: true or agency_id: "OECD".',
   annotations: {
     readOnlyHint: true,
     idempotentHint: true,

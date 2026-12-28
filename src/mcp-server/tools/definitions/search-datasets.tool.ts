@@ -4,16 +4,19 @@
  */
 
 import { tool, z } from '@cyanheads/mcp-ts-core';
-import { JsonRpcErrorCode } from '@cyanheads/mcp-ts-core/errors';
+import { JsonRpcErrorCode, McpError } from '@cyanheads/mcp-ts-core/errors';
 import { escapeMarkdownInline } from '@cyanheads/mcp-ts-core/utils';
+import { isArchivedAgency } from '@/services/oecd-http/external-service-root.js';
 import { upstreamRefusal } from '@/services/oecd-http/oecd-http.js';
 import { UpstreamBudget } from '@/services/oecd-http/upstream-budget.js';
 import {
   getStructureService,
   isDataflowNotFound,
+  isSafeSdmxId,
 } from '@/services/oecd-structure/oecd-structure-service.js';
-import type { OecdDataflow } from '@/services/oecd-structure/types.js';
+import type { OecdDataflow, OecdTopic, OecdTopicsIndex } from '@/services/oecd-structure/types.js';
 import { applyCountLimit, type CountLimit, countLimitSchema } from '@/utils/count-limit.js';
+import { foldText } from '@/utils/fold-text.js';
 import { tokenizeSearchQuery, WordStartText } from '@/utils/word-start-text.js';
 
 /**
@@ -21,6 +24,12 @@ import { tokenizeSearchQuery, WordStartText } from '@/utils/word-start-text.js';
  * a page near 1 MB per surface: a result serializes to at most ~444 bytes.
  */
 const LIMIT: CountLimit = { cap: 2_000, defaultValue: 20, tool: 'oecd_search_datasets' };
+
+/** Cap for optional best-effort topic enrichment when `topic` is not requested. */
+const TOPICS_BEST_EFFORT_BUDGET_MS = 5_000;
+
+/** Cap for best-effort archive lookup on `no_match` when `include_archived` is false. */
+const ARCHIVE_BEST_EFFORT_BUDGET_MS = 3_000;
 
 /**
  * Character budget for a returned description. OECD abstracts run to a median of
@@ -88,29 +97,15 @@ function locateTokens(
 }
 
 /**
- * Filter and rank dataflows for a trimmed query: empty lists all in catalog
- * order; exact dataflow ID matches return in catalog order without `matchedIn`;
- * otherwise word-start token matching runs in three tiers (name-tier ranked by
- * fewest uncovered words, split across name+description, description-only).
+ * Rank keyword matches in three tiers: the name carries every token (ordered by
+ * fewest uncovered name words, with catalog order breaking ties); the tokens
+ * are split so neither field carries them all (catalog order); the description
+ * alone carries every token (catalog order).
  */
-function matchDataflows(dataflows: readonly OecdDataflow[], trimmedQuery: string): SearchMatch[] {
-  if (trimmedQuery.length === 0) return dataflows.map((df) => ({ df }));
-
-  const queryLower = trimmedQuery.toLowerCase();
-  const idMatches = dataflows.filter((df) => matchesDataflowId(df, queryLower));
-  if (idMatches.length > 0) return idMatches.map((df) => ({ df }));
-
-  const tokens = tokenizeSearchQuery(trimmedQuery);
-  if (tokens.length === 0) return [];
-
-  /**
-   * Ranked in three tiers: the name carries every token (ordered by fewest
-   * uncovered name words, with catalog order breaking ties); the tokens are
-   * split so neither field carries them all (catalog order); the description
-   * alone carries every token (catalog order). 'both' therefore names two
-   * shapes — each field carrying every token on its own (first tier) and the
-   * split (second tier).
-   */
+function rankKeywordMatches(
+  dataflows: readonly OecdDataflow[],
+  tokens: readonly string[],
+): SearchMatch[] {
   const byName: RankedNameMatch[] = [];
   const split: SearchMatch[] = [];
   const byDescription: SearchMatch[] = [];
@@ -133,9 +128,81 @@ function matchDataflows(dataflows: readonly OecdDataflow[], trimmedQuery: string
   return [...byName, ...split, ...byDescription];
 }
 
+/**
+ * Filter and rank dataflows for a trimmed query: empty lists all in catalog
+ * order; exact dataflow ID matches return in catalog order without `matchedIn`;
+ * otherwise word-start token matching runs in three tiers (name-tier ranked by
+ * fewest uncovered words, split across name+description, description-only).
+ * Archived rows always sort after current rows across every mode.
+ */
+function matchDataflows(dataflows: readonly OecdDataflow[], trimmedQuery: string): SearchMatch[] {
+  if (trimmedQuery.length === 0) {
+    const current: SearchMatch[] = [];
+    const archived: SearchMatch[] = [];
+    for (const df of dataflows) {
+      (df.archived ? archived : current).push({ df });
+    }
+    return [...current, ...archived];
+  }
+
+  const queryLower = trimmedQuery.toLowerCase();
+  const currentIdMatches: SearchMatch[] = [];
+  const archivedIdMatches: SearchMatch[] = [];
+  for (const df of dataflows) {
+    if (!matchesDataflowId(df, queryLower)) continue;
+    (df.archived ? archivedIdMatches : currentIdMatches).push({ df });
+  }
+  if (currentIdMatches.length > 0 || archivedIdMatches.length > 0) {
+    return [...currentIdMatches, ...archivedIdMatches];
+  }
+
+  const tokens = tokenizeSearchQuery(trimmedQuery);
+  if (tokens.length === 0) return [];
+
+  const current: OecdDataflow[] = [];
+  const archived: OecdDataflow[] = [];
+  for (const df of dataflows) {
+    (df.archived ? archived : current).push(df);
+  }
+  return [...rankKeywordMatches(current, tokens), ...rankKeywordMatches(archived, tokens)];
+}
+
+/** Count how many dataflows in `candidates` match each folded token alone at a word start. */
+function countWordMatches(
+  candidates: readonly OecdDataflow[],
+  uniqueTokens: readonly string[],
+): Array<{ word: string; count: number }> {
+  const counts = uniqueTokens.map(() => 0);
+  for (const df of candidates) {
+    const name = new WordStartText(df.name);
+    const description = df.description ? new WordStartText(df.description) : undefined;
+    for (let i = 0; i < uniqueTokens.length; i++) {
+      const token = uniqueTokens[i];
+      if (token !== undefined && (name.matches(token) || (description?.matches(token) ?? false))) {
+        counts[i] = (counts[i] ?? 0) + 1;
+      }
+    }
+  }
+  return uniqueTokens.map((word, i) => ({ word, count: counts[i] ?? 0 }));
+}
+
+function isRequestCancelled(err: unknown, signal?: AbortSignal): boolean {
+  return (
+    Boolean(signal?.aborted) ||
+    (err instanceof McpError && err.code === JsonRpcErrorCode.RequestCancelled)
+  );
+}
+
+function scopeClause(agencyId: string | undefined, topic: string | undefined): string {
+  if (agencyId && topic) return ` in agency ${agencyId} and topic "${topic}"`;
+  if (agencyId) return ` in agency ${agencyId}`;
+  if (topic) return ` in topic "${topic}"`;
+  return '';
+}
+
 export const oecdSearchDatasets = tool('oecd_search_datasets', {
   description:
-    'Search OECD dataflows by keyword, theme, or exact dataflow ID, or omit query to list every dataflow in catalog order (optionally scoped to one agency_id). An exact ID query matches flow_ref ({agencyID},{dsd_id}@{df_id} or {agencyID},{df_id}), {dsd_id}@{df_id}, or a {df_id} containing "_" ignoring case. Otherwise each whitespace-separated token must match at the start of a word in folded dataflow names or descriptions, with name matches ranked first by fewest uncovered name words. Returns flow_ref identifiers, names, and agency IDs for use with oecd_get_dataset_info.',
+    'Search OECD dataflows by keyword, OECD:OECDCS1 topic, or exact dataflow ID, or omit query to list every dataflow in catalog order (optionally scoped to one agency_id or topic). Set include_archived: true to include OECD’s retired archive dataflows (or pass agency_id: "OECD" to search only archived dataflows); archived rows carry archived: true and always rank after current ones. An exact ID query matches flow_ref ({agencyID},{dsd_id}@{df_id} or {agencyID},{df_id}), {dsd_id}@{df_id}, or a {df_id} containing "_" ignoring case. Otherwise each whitespace-separated token must match at the start of a word in folded dataflow names or descriptions (never topic names), with name matches ranked first by fewest uncovered name words. Returns flow_ref identifiers, names, agency IDs, and OECD topics for use with oecd_get_dataset_info.',
   annotations: {
     readOnlyHint: true,
     idempotentHint: true,
@@ -146,13 +213,25 @@ export const oecdSearchDatasets = tool('oecd_search_datasets', {
       .string()
       .optional()
       .describe(
-        'Optional keyword, phrase, or exact dataflow ID to search for — e.g. "GDP", "house prices", "TiVA", "DSD_LFS@DF_IALFS_UNE_M", or "DF_IALFS_UNE_M". Omit or leave blank to list every dataflow in catalog order (all agencies, or only agency_id when set). When the whole trimmed query matches a dataflow flow_ref ({agencyID},{dsd_id}@{df_id} or {agencyID},{df_id}), its {dsd_id}@{df_id}, or a {df_id} containing "_", ignoring case, those dataflows are returned directly in catalog order. Otherwise every whitespace-separated token must start a word in the name or description, ignoring case, accents, curly apostrophes, and dash variants (outer double quotes are stripped, and an internal hyphen between word characters matches either "-" or a space): "price" matches "Prices", "Turkiye" matches "Türkiye", "house-prices" matches "house prices", and "tiva" matches "(TiVA)" but not "activation". A word starts after any character that is not a letter or digit, or at a lowercase-to-uppercase step ("markers" matches "RioMarkers"). A token that opens on such a character, like "&" or "-oecd", matches anywhere it occurs: "&" finds "R&D".',
+        'Optional keyword, phrase, or exact dataflow ID to search for — e.g. "GDP", "house prices", "TiVA", "DSD_LFS@DF_IALFS_UNE_M", or "DF_IALFS_UNE_M". Omit or leave blank to list every dataflow in catalog order (all agencies, or only agency_id and/or topic when set). When the whole trimmed query matches a dataflow flow_ref ({agencyID},{dsd_id}@{df_id} or {agencyID},{df_id}), its {dsd_id}@{df_id}, or a {df_id} containing "_", ignoring case, those dataflows are returned directly in catalog order. Otherwise every whitespace-separated token must start a word in the name or description (never topic names), ignoring case, accents, curly apostrophes, and dash variants (outer double quotes are stripped, and an internal hyphen between word characters matches either "-" or a space): "price" matches "Prices", "Turkiye" matches "Türkiye", "house-prices" matches "house prices", and "tiva" matches "(TiVA)" but not "activation". A word starts after any character that is not a letter or digit, or at a lowercase-to-uppercase step ("markers" matches "RioMarkers"). A token that opens on such a character, like "&" or "-oecd", matches anywhere it occurs: "&" finds "R&D".',
       ),
     agency_id: z
       .string()
       .optional()
       .describe(
-        'Optional agency identifier to restrict the search or listing scope — e.g. "OECD.SDD.NAD". Omit query with agency_id to list every dataflow published by that agency. Obtain valid agency IDs from oecd_list_agencies.',
+        'Optional agency identifier to restrict the search or listing scope — e.g. "OECD.SDD.NAD" for an active agency, or "OECD" (any letter case) to search or list OECD’s archived dataflows directly regardless of include_archived. Omit query with agency_id to list every dataflow published by that agency. Obtain active agency IDs from oecd_list_agencies.',
+      ),
+    topic: z
+      .string()
+      .optional()
+      .describe(
+        'Optional OECD:OECDCS1 topic path or name to restrict the search or listing scope — e.g. "HEA", "HEA.HEA_STA", or "Health status". Matched after Unicode folding (case-, accent-, and dash-insensitive); blank is treated as unset. Selecting a parent topic recursively includes all descendant subtopics, and a repeated topic name (such as "Pensions") matches all paths sharing it. Combines with query and agency_id; pass an unknown value to receive the full list of top-level OECD topics.',
+      ),
+    include_archived: z
+      .boolean()
+      .default(false)
+      .describe(
+        'Include OECD’s retired archived dataflows (/archive/rest, agency "OECD", no longer updated by OECD) alongside active dataflows. Default false so retired editions and non-English archive copies do not crowd active results. Archived rows carry archived: true and always rank after current dataflows across blank listings, exact ID lookups, and keyword searches. Ignored when agency_id is set to an active non-"OECD" agency; agency_id: "OECD" always reads the archive.',
       ),
     limit: countLimitSchema(LIMIT, 'Maximum number of results to return.'),
     offset: z
@@ -175,6 +254,12 @@ export const oecdSearchDatasets = tool('oecd_search_datasets', {
                 'Full flow reference — {agencyID},{dsd_id}@{df_id}, or {agencyID},{df_id} for the few dataflows OECD publishes without a datastructure prefix. Pass through unchanged to oecd_get_dataset_info or oecd_query_dataset.',
               ),
             agency_id: z.string().describe('Publishing agency identifier.'),
+            archived: z
+              .boolean()
+              .optional()
+              .describe(
+                'True for retired dataflows served from OECD’s archive service (/archive/rest), which OECD no longer updates; omitted (never false) on current dataflows.',
+              ),
             name: z.string().describe('Human-readable dataflow name.'),
             description: z
               .string()
@@ -188,11 +273,28 @@ export const oecdSearchDatasets = tool('oecd_search_datasets', {
               .describe(
                 'Which field carried every query token at a word start — "name" or "description" when only that one did, "both" when each did on its own or the tokens were split across the two. Absent when query was omitted, blank, or matched by exact dataflow ID.',
               ),
+            topics: z
+              .array(
+                z
+                  .object({
+                    path: z
+                      .string()
+                      .describe('Dotted OECD:OECDCS1 category path — e.g. "HEA" or "HEA.HEA_STA".'),
+                    name: z
+                      .string()
+                      .describe('Human-readable OECD topic name — e.g. "Health status".'),
+                  })
+                  .describe('An OECD:OECDCS1 topic assigned to this dataflow.'),
+              )
+              .optional()
+              .describe(
+                'OECD:OECDCS1 topics assigned to this dataflow. Omitted when the dataflow is uncategorized or optional topic metadata was unavailable.',
+              ),
           })
           .describe('A matching or listed OECD dataflow entry.'),
       )
       .describe(
-        'Dataflows for the requested page, up to the requested limit. When query matches by exact dataflow ID or is omitted or blank, returned in catalog order. Otherwise ranked in three tiers: the name carries every token (ordered by fewest uncovered name words, catalog order breaking ties); the tokens are split across name and description (catalog order); the description alone carries every token (catalog order).',
+        'Dataflows for the requested page, up to the requested limit. When query matches by exact dataflow ID or is omitted or blank, returned in catalog order. Otherwise ranked in three tiers: the name carries every token (ordered by fewest uncovered name words, catalog order breaking ties); the tokens are split across name and description (catalog order); the description alone carries every token (catalog order). Archived rows always follow current rows.',
       ),
     result_count: z
       .number()
@@ -200,7 +302,7 @@ export const oecdSearchDatasets = tool('oecd_search_datasets', {
     total_matches: z
       .number()
       .describe(
-        'Total dataflows matching the query — or total dataflows in the catalog or agency when query is omitted or blank — before applying offset and limit.',
+        'Total dataflows matching the query — or total dataflows in the catalog, agency, or topic scope when query is omitted or blank — before applying offset and limit.',
       ),
     offset: z
       .number()
@@ -214,7 +316,7 @@ export const oecdSearchDatasets = tool('oecd_search_datasets', {
       .string()
       .optional()
       .describe(
-        'Present when a requested limit was above the per-call maximum, naming the limit requested and the one served.',
+        'Present when a requested limit was clamped to the per-call maximum, a topic name matched multiple OECD:OECDCS1 paths, topic filtering excluded uncategorized dataflows in scope, or optional topic metadata was temporarily unavailable.',
       ),
     totalCount: z
       .number()
@@ -227,16 +329,23 @@ export const oecdSearchDatasets = tool('oecd_search_datasets', {
     {
       reason: 'no_match',
       code: JsonRpcErrorCode.NotFound,
-      when: 'No dataflows matched the search query, or the catalog or requested agency published no dataflows.',
+      when: 'No dataflows matched the search query or topic filter, or the catalog or requested agency published no dataflows.',
       recovery:
-        'Search whole words or the start of a word — a term matches where it starts a word in a name or description, so a fragment from the middle of a word matches nothing — omit query to list all dataflows in an agency, or use oecd_list_agencies to discover agencies with published dataflows.',
+        'Use any per-word match counts to drop or respell low- or zero-count words, and move country names or years into oecd_query_dataset keys and periods instead of the search query. Pass include_archived: true when archived matches are reported or to search retired OECD dataflows. Search whole words or the start of a word — a term matches where it starts a word in a name or description, so a fragment from the middle of a word matches nothing — omit query or topic to broaden the scope, or use oecd_list_agencies to discover active agencies.',
+    },
+    {
+      reason: 'topic_not_found',
+      code: JsonRpcErrorCode.NotFound,
+      when: 'The supplied topic did not match any path or name in the OECD:OECDCS1 category scheme.',
+      recovery:
+        'Retry with one of the top-level topic paths or names listed in this error, use a dotted subtopic path returned on dataflows, or omit topic to search across all topics.',
     },
     {
       reason: 'agency_not_found',
       code: JsonRpcErrorCode.NotFound,
       when: 'The supplied agency_id does not exist in the OECD SDMX catalog.',
       recovery:
-        'Call oecd_list_agencies for the valid agency IDs and retry with one of them, ' +
+        'Call oecd_list_agencies for valid active agency IDs, pass agency_id: "OECD" to search archived dataflows, ' +
         'or omit agency_id to search the whole catalog.',
     },
     {
@@ -294,48 +403,277 @@ export const oecdSearchDatasets = tool('oecd_search_datasets', {
   async handler(input, ctx) {
     const agencyId = input.agency_id?.trim() || undefined;
     const trimmedQuery = (input.query ?? '').trim();
+    const trimmedTopic = input.topic?.trim() || undefined;
+    const isArchiveAgency = agencyId !== undefined && isArchivedAgency(agencyId);
+    const includeArchived = input.include_archived;
 
     ctx.log.info('Searching OECD dataflows', {
       query: input.query,
       agencyId,
+      topic: trimmedTopic,
+      includeArchived,
       limit: input.limit,
       offset: input.offset,
     });
 
-    let dataflows: OecdDataflow[];
-    try {
-      dataflows = await getStructureService().fetchDataflows(
-        new UpstreamBudget(ctx.signal),
-        agencyId,
+    if (agencyId && !isSafeSdmxId(agencyId)) {
+      throw ctx.fail(
+        'agency_not_found',
+        `No OECD agency is published under the identifier "${agencyId}"`,
       );
-    } catch (err) {
-      if (agencyId && isDataflowNotFound(err as Error)) {
-        throw ctx.fail(
-          'agency_not_found',
-          `No OECD agency is published under the identifier "${agencyId}"`,
-          undefined,
-          { cause: err as Error },
-        );
-      }
+    }
+
+    const service = getStructureService();
+    const budget = new UpstreamBudget(ctx.signal);
+
+    const needsPublic = !isArchiveAgency;
+    const needsArchive = isArchiveAgency || (includeArchived && agencyId === undefined);
+    const needsRequiredTopics = trimmedTopic !== undefined;
+    const needsOptionalTopics = !needsRequiredTopics && !isArchiveAgency;
+
+    const cancelRequired = new AbortController();
+    const requiredSignal = ctx.signal
+      ? AbortSignal.any([ctx.signal, cancelRequired.signal])
+      : cancelRequired.signal;
+    const requiredBudget = new UpstreamBudget(requiredSignal, budget.remainingMs());
+    const topicsBudget = requiredBudget.within(TOPICS_BEST_EFFORT_BUDGET_MS);
+
+    let topicsDegraded = false;
+
+    const publicPromise: Promise<OecdDataflow[]> | undefined = needsPublic
+      ? service.fetchDataflows(requiredBudget, agencyId).catch((err: unknown) => {
+          cancelRequired.abort();
+          throw err;
+        })
+      : undefined;
+
+    const archivePromise: Promise<OecdDataflow[]> | undefined = needsArchive
+      ? service.fetchArchivedDataflows(requiredBudget, 'retry').catch((err: unknown) => {
+          cancelRequired.abort();
+          throw err;
+        })
+      : undefined;
+
+    const requiredTopicsPromise: Promise<OecdTopicsIndex> | undefined = needsRequiredTopics
+      ? service.fetchTopicsIndex(requiredBudget, 'retry').catch((err: unknown) => {
+          cancelRequired.abort();
+          throw err;
+        })
+      : undefined;
+
+    const optionalTopicsPromise: Promise<OecdTopicsIndex | null> = needsOptionalTopics
+      ? service.fetchTopicsIndex(topicsBudget, 'once').catch((err: unknown) => {
+          if (ctx.signal?.aborted) throw err;
+          if (cancelRequired.signal.aborted) return null;
+          if (isRequestCancelled(err)) throw err;
+          topicsDegraded = true;
+          ctx.log.warning('OECD topics unavailable — returning search results without topics', {
+            error: err instanceof Error ? err.message : String(err),
+          });
+          return null;
+        })
+      : Promise.resolve(null);
+
+    const [publicResult, archiveResult, requiredTopicsResult, optionalTopicsResult] =
+      await Promise.allSettled([
+        publicPromise ?? Promise.resolve<OecdDataflow[]>([]),
+        archivePromise ?? Promise.resolve<OecdDataflow[]>([]),
+        requiredTopicsPromise ?? Promise.resolve<OecdTopicsIndex | null>(null),
+        optionalTopicsPromise,
+      ]);
+
+    const failUpstream = (err: unknown): never => {
       const refusal = upstreamRefusal(err);
       if (refusal) {
         throw ctx.fail(refusal.reason, refusal.message, undefined, { cause: err as Error });
       }
       throw err;
+    };
+
+    const requiredErrors: Array<{ kind: 'archive' | 'public' | 'topics'; err: unknown }> = [];
+    if (publicResult.status === 'rejected') {
+      requiredErrors.push({ kind: 'public', err: publicResult.reason });
+    }
+    if (archiveResult.status === 'rejected') {
+      requiredErrors.push({ kind: 'archive', err: archiveResult.reason });
+    }
+    if (requiredTopicsResult.status === 'rejected') {
+      requiredErrors.push({ kind: 'topics', err: requiredTopicsResult.reason });
     }
 
-    const matches = matchDataflows(dataflows, trimmedQuery);
+    if (requiredErrors.length > 0) {
+      if (ctx.signal?.aborted) throw requiredErrors[0]?.err;
+      const publicNotFound = requiredErrors.find(
+        (entry) =>
+          entry.kind === 'public' &&
+          agencyId !== undefined &&
+          !isArchiveAgency &&
+          isDataflowNotFound(entry.err as Error),
+      );
+      if (publicNotFound) {
+        throw ctx.fail(
+          'agency_not_found',
+          `No OECD agency is published under the identifier "${agencyId}"`,
+          undefined,
+          { cause: publicNotFound.err as Error },
+        );
+      }
+      const rootCause =
+        requiredErrors.find(
+          (entry) => !(cancelRequired.signal.aborted && isRequestCancelled(entry.err)),
+        ) ?? requiredErrors[0];
+      failUpstream(rootCause?.err);
+    }
+
+    if (optionalTopicsResult.status === 'rejected') {
+      failUpstream(optionalTopicsResult.reason);
+    }
+
+    const publicFlows = publicResult.status === 'fulfilled' ? publicResult.value : [];
+    const archivedFlows = archiveResult.status === 'fulfilled' ? archiveResult.value : [];
+    const dataflows: OecdDataflow[] =
+      archivedFlows.length === 0
+        ? publicFlows
+        : publicFlows.length === 0
+          ? archivedFlows
+          : [...publicFlows, ...archivedFlows];
+    const topicsIndex: OecdTopicsIndex | null =
+      requiredTopicsResult.status === 'fulfilled' && requiredTopicsResult.value !== null
+        ? requiredTopicsResult.value
+        : optionalTopicsResult.status === 'fulfilled'
+          ? optionalTopicsResult.value
+          : null;
+
+    const notes: string[] = [];
+    let candidates: readonly OecdDataflow[] = dataflows;
+    let uncategorizedCount = 0;
+
+    if (trimmedTopic && topicsIndex) {
+      const foldedTopic = foldText(trimmedTopic);
+      const byPath = topicsIndex.tree.byFoldedPath.get(foldedTopic);
+      const matchedTopics: readonly OecdTopic[] = byPath
+        ? [byPath]
+        : (topicsIndex.tree.byFoldedName.get(foldedTopic) ?? []);
+
+      if (matchedTopics.length === 0) {
+        const topList = topicsIndex.tree.topTopics.map((t) => `${t.path} (${t.name})`).join(', ');
+        const suffix = topList ? ` Top-level topics: ${topList}.` : '';
+        throw ctx.fail(
+          'topic_not_found',
+          `No OECD topic matched "${trimmedTopic}".${suffix}`,
+          topicsIndex.tree.topTopics.length > 0
+            ? { top_topics: topicsIndex.tree.topTopics.map(({ path, name }) => ({ path, name })) }
+            : undefined,
+        );
+      }
+
+      const allowedPaths = new Set<string>();
+      for (const topic of matchedTopics) {
+        const descendants = topicsIndex.tree.descendantsByPath.get(topic.path);
+        if (descendants) {
+          for (const path of descendants) allowedPaths.add(path);
+        }
+      }
+
+      const filtered: OecdDataflow[] = [];
+      for (const df of dataflows) {
+        const dfTopics = topicsIndex.topicsFor(df);
+        if (dfTopics.length === 0) {
+          uncategorizedCount++;
+          continue;
+        }
+        if (dfTopics.some((t) => allowedPaths.has(t.path))) {
+          filtered.push(df);
+        }
+      }
+      candidates = filtered;
+
+      if (matchedTopics.length > 1) {
+        const paths = matchedTopics.map((t) => t.path).join(', ');
+        notes.push(
+          `Topic "${trimmedTopic}" matches ${matchedTopics.length} paths (${paths}); results include dataflows from all of them.`,
+        );
+      }
+      if (uncategorizedCount > 0) {
+        notes.push(
+          `${uncategorizedCount} of ${dataflows.length} dataflow${dataflows.length === 1 ? '' : 's'} in this scope ${uncategorizedCount === 1 ? 'has' : 'have'} no OECD topic and ${uncategorizedCount === 1 ? 'is' : 'are'} excluded from topic filtering.`,
+        );
+      }
+    }
+
+    const matches = matchDataflows(candidates, trimmedQuery);
 
     // Keyed to the raw match count, before offset — an offset past the end is an
     // empty page, not an absent dataset.
     if (matches.length === 0) {
-      const message =
-        trimmedQuery.length === 0
-          ? agencyId
-            ? `No dataflows found in agency ${agencyId}`
-            : 'No dataflows found in the OECD catalog'
-          : `No dataflows matched "${input.query}"${agencyId ? ` in agency ${agencyId}` : ''}`;
-      throw ctx.fail('no_match', message);
+      const scope = scopeClause(agencyId, trimmedTopic);
+      const uncategorizedScopeSuffix =
+        trimmedTopic !== undefined &&
+        candidates.length === 0 &&
+        uncategorizedCount > 0 &&
+        uncategorizedCount === dataflows.length
+          ? ` ${uncategorizedCount} of ${dataflows.length} dataflow${dataflows.length === 1 ? '' : 's'} in this scope ${uncategorizedCount === 1 ? 'has' : 'have'} no OECD topic and ${uncategorizedCount === 1 ? 'is' : 'are'} excluded from topic filtering — omit topic to search ${dataflows.length === 1 ? 'it' : 'them'}.`
+          : '';
+      if (trimmedQuery.length === 0) {
+        const baseMessage = scope
+          ? `No dataflows found${scope}`
+          : 'No dataflows found in the OECD catalog';
+        throw ctx.fail(
+          'no_match',
+          uncategorizedScopeSuffix ? `${baseMessage}.${uncategorizedScopeSuffix}` : baseMessage,
+        );
+      }
+
+      const uniqueTokens = [...new Set(tokenizeSearchQuery(trimmedQuery))];
+      const wordMatches =
+        candidates.length > 0 && uniqueTokens.length >= 2
+          ? countWordMatches(candidates, uniqueTokens)
+          : undefined;
+
+      let archivedMatchCount = 0;
+      if (!includeArchived && !agencyId && !trimmedTopic && uniqueTokens.length > 0) {
+        try {
+          const archivedCatalog = await service.fetchArchivedDataflows(
+            budget.within(ARCHIVE_BEST_EFFORT_BUDGET_MS),
+            'once',
+          );
+          archivedMatchCount = matchDataflows(archivedCatalog, trimmedQuery).length;
+        } catch (err) {
+          if (isRequestCancelled(err, ctx.signal)) throw err;
+          ctx.log.warning('OECD archive lookup failed during no_match check', {
+            error: err instanceof Error ? err.message : String(err),
+          });
+        }
+      }
+
+      const archivedSuffix =
+        archivedMatchCount > 0
+          ? ` ${archivedMatchCount} archived ${archivedMatchCount === 1 ? 'dataflow matches' : 'dataflows match'} — re-run with include_archived: true to include archived dataflows.`
+          : '';
+
+      if (wordMatches || archivedMatchCount > 0) {
+        const data = {
+          ...(wordMatches ? { word_matches: wordMatches } : {}),
+          ...(archivedMatchCount > 0 ? { archived_matches: archivedMatchCount } : {}),
+        };
+        if (wordMatches) {
+          const countsText = wordMatches.map(({ word, count }) => `${word} ${count}`).join(', ');
+          const message = `No dataflow holds every word of "${trimmedQuery}"${scope}. Dataflows matching each word alone: ${countsText}.${archivedSuffix}`;
+          throw ctx.fail('no_match', message, data);
+        }
+        throw ctx.fail(
+          'no_match',
+          `No dataflows matched "${input.query}"${scope}.${archivedSuffix}`,
+          data,
+        );
+      }
+
+      throw ctx.fail(
+        'no_match',
+        uncategorizedScopeSuffix
+          ? `No dataflows matched "${input.query}"${scope}.${uncategorizedScopeSuffix}`
+          : `No dataflows matched "${input.query}"${scope}`,
+      );
     }
 
     const limit = applyCountLimit(input.limit, LIMIT, ctx);
@@ -346,21 +684,33 @@ export const oecdSearchDatasets = tool('oecd_search_datasets', {
       offset: input.offset,
     });
 
-    // The clamp is the only notice this tool writes, so it needs no joining.
-    if (limit.notice) ctx.enrich.notice(limit.notice);
+    if (limit.notice) notes.unshift(limit.notice);
+    if (topicsDegraded) {
+      notes.push(
+        'OECD topic metadata was temporarily unavailable; results are returned without topics.',
+      );
+    }
+    if (notes.length > 0) ctx.enrich.notice(notes.join(' '));
     // Disclose the full match count when matches remain beyond the returned page.
     if (input.offset + page.length < matches.length) {
       ctx.enrich.total(matches.length);
     }
 
     return {
-      dataflows: page.map(({ df, matchedIn }) => ({
-        flow_ref: df.flowRef,
-        agency_id: df.agencyId,
-        name: df.name,
-        ...(df.description ? { description: truncateDescription(df.description) } : {}),
-        ...(matchedIn ? { matched_in: matchedIn } : {}),
-      })),
+      dataflows: page.map(({ df, matchedIn }) => {
+        const topics = topicsIndex?.topicsFor(df);
+        return {
+          flow_ref: df.flowRef,
+          agency_id: df.agencyId,
+          ...(df.archived ? { archived: true as const } : {}),
+          name: df.name,
+          ...(df.description ? { description: truncateDescription(df.description) } : {}),
+          ...(matchedIn ? { matched_in: matchedIn } : {}),
+          ...(topics && topics.length > 0
+            ? { topics: topics.map(({ path, name }) => ({ path, name })) }
+            : {}),
+        };
+      }),
       result_count: page.length,
       total_matches: matches.length,
       offset: input.offset,
@@ -374,12 +724,19 @@ export const oecdSearchDatasets = tool('oecd_search_datasets', {
         `starting at offset ${result.offset}`,
       '',
       ...result.dataflows.map((df) => {
+        const archivedTag = df.archived ? ' [archived]' : '';
         const matchSuffix = df.matched_in ? ` (matched_in: ${df.matched_in})` : '';
         const entry = [
-          `- **${escapeMarkdownInline(df.flow_ref)}**${matchSuffix}`,
+          `- **${escapeMarkdownInline(df.flow_ref)}**${archivedTag}${matchSuffix}`,
           `  ${escapeMarkdownInline(df.name)}`,
           `  Agency: ${escapeMarkdownInline(df.agency_id)}`,
         ];
+        if (df.topics && df.topics.length > 0) {
+          const rendered = df.topics
+            .map((t) => `${escapeMarkdownInline(t.name)} (${escapeMarkdownInline(t.path)})`)
+            .join(', ');
+          entry.push(`  Topics: ${rendered}`);
+        }
         if (df.description) entry.push(`  ${escapeMarkdownInline(df.description)}`);
         return entry.join('\n');
       }),

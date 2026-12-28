@@ -22,11 +22,14 @@ import {
   installScriptedFetch,
   json,
   observe,
+  onFakeTime,
   PROXY_PAGE,
+  rejectionOf,
   runUntil,
   type ScriptedAnswer,
   type ScriptedFetch,
   STALL,
+  stall,
 } from '../helpers/scripted-fetch.js';
 
 /**
@@ -94,11 +97,29 @@ const PAGED_RESPONSE = {
   },
 };
 
-/** A fresh `Response` per call — a single instance can only be read once. */
+const EMPTY_CATEGORY_SCHEME = {
+  data: { categorySchemes: [{ id: 'OECDCS1', agencyID: 'OECD', version: '5.4', categories: [] }] },
+};
+const EMPTY_CATEGORISATIONS = { data: { categorisations: [] } };
+
+/**
+ * A fresh `Response` per call — a single instance can only be read once.
+ * Routes topic endpoints to empty OECDCS1 structures so non-topic tests stay
+ * focused on catalog behavior without emitting degraded-topic notices.
+ */
 function stubFetchJson(body: unknown) {
   vi.stubGlobal(
     'fetch',
-    vi.fn(() => Promise.resolve(Response.json(body))),
+    vi.fn((input: string | URL | Request) => {
+      const url = typeof input === 'string' ? input : input instanceof URL ? input.href : input.url;
+      if (url.includes('/categoryscheme/OECD/OECDCS1')) {
+        return Promise.resolve(Response.json(EMPTY_CATEGORY_SCHEME));
+      }
+      if (url.includes('/categorisation/all')) {
+        return Promise.resolve(Response.json(EMPTY_CATEGORISATIONS));
+      }
+      return Promise.resolve(Response.json(body));
+    }),
   );
 }
 
@@ -798,9 +819,23 @@ describe('oecdSearchDatasets catalog reuse', () => {
     http.restore();
   });
 
-  it('reads the catalog once for two searches and an agency listing inside its max-age', async () => {
+  it('reads the catalog and topics once for two searches and an agency listing inside their max-age', async () => {
     http.route(
       { match: `${FAKE_BASE}/dataflow`, respond: () => cacheableJson(DATAFLOWS_RESPONSE) },
+      {
+        match: `${FAKE_BASE}/categoryscheme/OECD/OECDCS1`,
+        respond: () =>
+          Response.json(EMPTY_CATEGORY_SCHEME, {
+            headers: { 'cache-control': 'public,max-age=7200' },
+          }),
+      },
+      {
+        match: `${FAKE_BASE}/categorisation/all`,
+        respond: () =>
+          Response.json(EMPTY_CATEGORISATIONS, {
+            headers: { 'cache-control': 'public,max-age=7200' },
+          }),
+      },
       {
         match: `${FAKE_BASE}/agencyscheme/OECD`,
         respond: () => cacheableJson({ data: { agencySchemes: [] } }),
@@ -812,6 +847,12 @@ describe('oecdSearchDatasets catalog reuse', () => {
     const agencies = await runToolContract(oecdListAgencies, {});
 
     expect(http.calls.filter((c) => c.request.url === `${FAKE_BASE}/dataflow`)).toHaveLength(1);
+    expect(
+      http.calls.filter((c) => c.request.url === `${FAKE_BASE}/categoryscheme/OECD/OECDCS1`),
+    ).toHaveLength(1);
+    expect(
+      http.calls.filter((c) => c.request.url === `${FAKE_BASE}/categorisation/all`),
+    ).toHaveLength(1);
     // Each call still answers from the catalog the one request returned.
     expect(national.structuredContent).toMatchObject({
       dataflows: [{ flow_ref: 'OECD.SDD.NAD,DSD_NAAG@DF_NAAG_I' }],
@@ -867,7 +908,7 @@ describe('oecdSearchDatasets upstream failure wiring', () => {
 
     const { error, text } = await toolWireFailure(oecdSearchDatasets, input);
 
-    expect(http.requests).toHaveLength(1);
+    expect(http.requestsTo('/dataflow')).toHaveLength(1);
     expect(error).toMatchObject({
       code: JsonRpcErrorCode.ServiceUnavailable,
       data: { reason: 'upstream_unreadable', recovery: { hint }, retryable: false },
@@ -899,7 +940,10 @@ describe('oecdSearchDatasets upstream failure wiring', () => {
 
     expect(pendingBefore).toBe(true);
     expect(call.settledAtMs).toBe(50_000);
-    expect(http.requests).toHaveLength(2);
+    expect(http.requestsTo('/dataflow')).toHaveLength(2);
+    // Optional best-effort topic reads issue at most one attempt each and never retry.
+    expect(http.requestsTo('/categoryscheme/OECD/OECDCS1')).toHaveLength(1);
+    expect(http.requestsTo('/categorisation/all')).toHaveLength(1);
     expect(outcome).toMatchObject({
       status: 'fulfilled',
       value: {
@@ -972,15 +1016,27 @@ describe('oecdSearchDatasets catalog and agency listing (optional query)', () =>
         ],
       },
     };
-    http.route({
-      match: `${FAKE_BASE}/dataflow/OECD.ELS.HD`,
-      respond: () => Response.json(agencyCatalog),
-    });
+    http.route(
+      {
+        match: `${FAKE_BASE}/dataflow/OECD.ELS.HD`,
+        respond: () => Response.json(agencyCatalog),
+      },
+      {
+        match: `${FAKE_BASE}/categoryscheme/OECD/OECDCS1`,
+        respond: () => Response.json(EMPTY_CATEGORY_SCHEME),
+      },
+      {
+        match: `${FAKE_BASE}/categorisation/all`,
+        respond: () => Response.json(EMPTY_CATEGORISATIONS),
+      },
+    );
 
     const result = await runToolContract(oecdSearchDatasets, { agency_id: 'OECD.ELS.HD' });
 
     expect(result.isError).toBeFalsy();
-    expect(http.calls.map((c) => c.request.url)).toEqual([`${FAKE_BASE}/dataflow/OECD.ELS.HD`]);
+    expect(http.calls.map((c) => c.request.url).filter((url) => url.includes('/dataflow'))).toEqual(
+      [`${FAKE_BASE}/dataflow/OECD.ELS.HD`],
+    );
     const structured = result.structuredContent as {
       dataflows: Array<Record<string, unknown>>;
       result_count: number;
@@ -1013,15 +1069,27 @@ describe('oecdSearchDatasets catalog and agency listing (optional query)', () =>
   });
 
   it('lists the full catalog in catalog order when called with {}', async () => {
-    http.route({
-      match: `${FAKE_BASE}/dataflow`,
-      respond: () => Response.json(DATAFLOWS_RESPONSE),
-    });
+    http.route(
+      {
+        match: `${FAKE_BASE}/dataflow`,
+        respond: () => Response.json(DATAFLOWS_RESPONSE),
+      },
+      {
+        match: `${FAKE_BASE}/categoryscheme/OECD/OECDCS1`,
+        respond: () => Response.json(EMPTY_CATEGORY_SCHEME),
+      },
+      {
+        match: `${FAKE_BASE}/categorisation/all`,
+        respond: () => Response.json(EMPTY_CATEGORISATIONS),
+      },
+    );
 
     const result = await runToolContract(oecdSearchDatasets, {});
 
     expect(result.isError).toBeFalsy();
-    expect(http.calls.map((c) => c.request.url)).toEqual([`${FAKE_BASE}/dataflow`]);
+    expect(http.calls.map((c) => c.request.url).filter((url) => url.includes('/dataflow'))).toEqual(
+      [`${FAKE_BASE}/dataflow`],
+    );
     const structured = result.structuredContent as {
       dataflows: Array<Record<string, unknown>>;
       result_count: number;
@@ -1509,6 +1577,14 @@ describe('oecdSearchDatasets exact ID lookup (#87) and agency_id trimming (#83)'
           }),
       },
       { match: `${FAKE_BASE}/dataflow`, respond: () => Response.json(ID_CATALOG) },
+      {
+        match: `${FAKE_BASE}/categoryscheme/OECD/OECDCS1`,
+        respond: () => Response.json(EMPTY_CATEGORY_SCHEME),
+      },
+      {
+        match: `${FAKE_BASE}/categorisation/all`,
+        respond: () => Response.json(EMPTY_CATEGORISATIONS),
+      },
     );
   });
 
@@ -1645,7 +1721,9 @@ describe('oecdSearchDatasets exact ID lookup (#87) and agency_id trimming (#83)'
       agency_id: '  OECD.SDD.TPS  ',
     });
     expect(trimmed.isError).toBeFalsy();
-    expect(http.calls.map((c) => c.request.url)).toEqual([`${FAKE_BASE}/dataflow/OECD.SDD.TPS`]);
+    expect(http.calls.map((c) => c.request.url).filter((url) => url.includes('/dataflow'))).toEqual(
+      [`${FAKE_BASE}/dataflow/OECD.SDD.TPS`],
+    );
     expect(trimmed.structuredContent).toMatchObject({
       dataflows: [{ flow_ref: 'OECD.SDD.TPS,DSD_LFS@DF_IALFS_UNE_M' }],
     });
@@ -1657,7 +1735,9 @@ describe('oecdSearchDatasets exact ID lookup (#87) and agency_id trimming (#83)'
       agency_id: '   \t ',
     });
     expect(blankAgency.isError).toBeFalsy();
-    expect(http.calls.map((c) => c.request.url)).toEqual([`${FAKE_BASE}/dataflow`]);
+    expect(http.calls.map((c) => c.request.url).filter((url) => url.includes('/dataflow'))).toEqual(
+      [`${FAKE_BASE}/dataflow`],
+    );
     expect(blankAgency.structuredContent).toMatchObject({ total_matches: 2 });
   });
 
@@ -1671,5 +1751,1211 @@ describe('oecdSearchDatasets exact ID lookup (#87) and agency_id trimming (#83)'
       data: { reason: 'agency_not_found' },
     });
     expect(http.calls).toHaveLength(0);
+  });
+});
+
+// ── Per-word counts on no_match (#97) ─────────────────────────────────────────
+
+describe('oecdSearchDatasets per-word no_match counts (#97)', () => {
+  const WORD_MATCH_CATALOG = {
+    data: {
+      dataflows: [
+        catalogFlow(
+          'OECD.ECO.MPD',
+          'DSD_AN_HOUSE_PRICES@DF_HOUSE_PRICES',
+          'Analytical house prices indicators',
+          'Residential property prices across OECD economies.',
+        ),
+        catalogFlow(
+          'OECD.SDD.TPS',
+          'DSD_TURKEY@DF_TURKIYE',
+          'Türkiye labor statistics',
+          'Indicators for Türkiye and New Zealand households.',
+        ),
+        catalogFlow(
+          'OECD.SDD.NAD',
+          'DSD_PDB@DF_PDB',
+          'Productivity indicators',
+          'Productivity growth across member economies.',
+        ),
+        catalogFlow(
+          'OECD.SDD.TPS',
+          'DSD_LFS@DF_IALFS_UNE_M',
+          'Monthly unemployment rates',
+          'Harmonised monthly unemployment rates.',
+        ),
+      ],
+    },
+  };
+
+  const EMPTY_SCHEME = { data: { categorySchemes: [{ id: 'OECDCS1', categories: [] }] } };
+  const EMPTY_CATS = { data: { categorisations: [] } };
+  const http = createFetchMock();
+
+  beforeEach(() => {
+    http.reset();
+    http.install();
+    process.env.OECD_BASE_URL = FAKE_BASE;
+    process.env.OECD_TIMEOUT_MS = '5000';
+    initStructureService();
+    http.route(
+      {
+        match: `${FAKE_BASE}/dataflow/OECD.SDD.NAD`,
+        respond: () =>
+          cacheableJson({
+            data: {
+              dataflows: WORD_MATCH_CATALOG.data.dataflows.filter(
+                (f) => f.agencyID === 'OECD.SDD.NAD',
+              ),
+            },
+          }),
+      },
+      {
+        match: `${FAKE_BASE}/dataflow/OECD.EMPTY`,
+        respond: () => cacheableJson({ data: { dataflows: [] } }),
+      },
+      { match: `${FAKE_BASE}/dataflow`, respond: () => cacheableJson(WORD_MATCH_CATALOG) },
+      {
+        match: `${FAKE_BASE}/categoryscheme/OECD/OECDCS1`,
+        respond: () => cacheableJson(EMPTY_SCHEME),
+      },
+      { match: `${FAKE_BASE}/categorisation/all`, respond: () => cacheableJson(EMPTY_CATS) },
+    );
+  });
+
+  afterEach(() => {
+    http.restore();
+  });
+
+  it('includes per-word counts in message and data.word_matches on multi-word no_match', async () => {
+    const { error, text } = await toolWireFailure(oecdSearchDatasets, {
+      query: 'labor productivity',
+    });
+
+    expect(error).toMatchObject({
+      code: JsonRpcErrorCode.NotFound,
+      data: {
+        reason: 'no_match',
+        recovery: { hint: declaredRecovery(oecdSearchDatasets, 'no_match') },
+        word_matches: [
+          { word: 'labor', count: 1 },
+          { word: 'productivity', count: 1 },
+        ],
+      },
+    });
+    expect(error.message).toBe(
+      'No dataflow holds every word of "labor productivity". Dataflows matching each word alone: labor 1, productivity 1.',
+    );
+    expect(text).toContain('labor 1, productivity 1');
+    expect(text).toContain(declaredRecovery(oecdSearchDatasets, 'no_match'));
+    // Recovery advises dropping/respelling low/zero words and moving countries/years to oecd_query_dataset
+    expect(declaredRecovery(oecdSearchDatasets, 'no_match')).toMatch(/oecd_query_dataset/);
+    expect(declaredRecovery(oecdSearchDatasets, 'no_match')).toMatch(/country|countries/i);
+    // Zero extra dataflow requests beyond the single catalog read
+    expect(http.calls.filter((c) => c.request.url === `${FAKE_BASE}/dataflow`)).toHaveLength(1);
+  });
+
+  it('deduplicates folded tokens in first-seen order and handles quotes, folding, and internal hyphens', async () => {
+    const dup = await toolWireFailure(oecdSearchDatasets, {
+      query: 'Labor LABOR productivity',
+    });
+    expect(dup.error.data.word_matches).toEqual([
+      { word: 'labor', count: 1 },
+      { word: 'productivity', count: 1 },
+    ]);
+
+    const normalized = await toolWireFailure(oecdSearchDatasets, {
+      query: '"house-prices" Turkiye missingword',
+    });
+    expect(normalized.error.data.word_matches).toEqual([
+      { word: 'house-prices', count: 1 },
+      { word: 'turkiye', count: 1 },
+      { word: 'missingword', count: 0 },
+    ]);
+  });
+
+  it('scopes word_matches to agency_id and keeps "in agency <agency_id>" in the message', async () => {
+    const { error } = await toolWireFailure(oecdSearchDatasets, {
+      query: 'labor productivity',
+      agency_id: 'OECD.SDD.NAD',
+    });
+
+    expect(error.data.word_matches).toEqual([
+      { word: 'labor', count: 0 },
+      { word: 'productivity', count: 1 },
+    ]);
+    expect(error.message).toContain('in agency OECD.SDD.NAD');
+    expect(error.message).toContain('labor 0, productivity 1');
+  });
+
+  it('includes word_matches when a multi-token ID+word query misses exact-ID and word-start search', async () => {
+    const { error } = await toolWireFailure(oecdSearchDatasets, {
+      query: 'DF_IALFS_UNE_M unemployment',
+    });
+
+    expect(error.data.word_matches).toEqual([
+      { word: 'df_ialfs_une_m', count: 0 },
+      { word: 'unemployment', count: 1 },
+    ]);
+  });
+
+  it.each([
+    ['single token', { query: 'xyzzy' }],
+    ['duplicate single token', { query: 'xyzzy XYZZY' }],
+    ['quote-padded single token', { query: '"" xyzzy' }],
+    ['one-token exact ID miss', { query: 'DSD_UNKNOWN@DF_UNKNOWN' }],
+    ['zero-token quotes', { query: '""' }],
+    ['zero-token combining mark', { query: '\u0301' }],
+    [
+      'empty agency scope with multi-word query',
+      { query: 'labor productivity', agency_id: 'OECD.EMPTY' },
+    ],
+  ])('omits word_matches and keeps existing message shape for %s', async (_label, args) => {
+    const { error } = await toolWireFailure(oecdSearchDatasets, args);
+
+    expect(error.code).toBe(JsonRpcErrorCode.NotFound);
+    expect(error.data.reason).toBe('no_match');
+    expect(error.data).not.toHaveProperty('word_matches');
+    expect(error.message).toMatch(/^No dataflows matched/);
+  });
+});
+
+// ── OECD topics filtering and enrichment (#98) ────────────────────────────────
+
+describe('oecdSearchDatasets OECD topics (#98)', () => {
+  const TOPICS_SCHEME = {
+    data: {
+      categorySchemes: [
+        {
+          id: 'OECDCS1',
+          agencyID: 'OECD',
+          version: '5.4',
+          categories: [
+            {
+              id: 'AGR',
+              name: 'Agriculture and fisheries',
+              categories: [
+                {
+                  id: 'AGR_TRD',
+                  name: 'Agricultural trade and markets',
+                  categories: [
+                    {
+                      id: 'AGR_TRD_OUT',
+                      name: 'Agricultural market outlook (OECD-FAO agricultural outlook)',
+                    },
+                  ],
+                },
+              ],
+            },
+            {
+              id: 'ECO',
+              name: 'Economy',
+              categories: [
+                {
+                  id: 'ECO_NAD',
+                  name: 'National accounts',
+                  categories: [
+                    {
+                      id: 'ECO_NAD_GNF',
+                      name: 'Government non-financial accounts',
+                      categories: [{ id: 'ECO_NAD_GNF_PNS', name: 'Pensions' }],
+                    },
+                    {
+                      id: 'ECO_NAD_FBS',
+                      name: 'Financial balance sheets',
+                      categories: [{ id: 'ECO_NAD_FBS_PNS', name: 'Pensions' }],
+                    },
+                  ],
+                },
+              ],
+            },
+            {
+              id: 'FIN',
+              name: 'Finance and investment',
+              categories: [
+                {
+                  id: 'FIN_PIN',
+                  name: 'Pensions and insurance',
+                  categories: [{ id: 'FIN_PIN_PEN', name: 'Pensions' }],
+                },
+              ],
+            },
+            {
+              id: 'GEO',
+              name: 'Regional, rural and urban development',
+              categories: [{ id: 'GEO_URB', name: 'Cities and functional urban areas' }],
+            },
+            {
+              id: 'HEA',
+              name: 'Health',
+              categories: [
+                { id: 'HEA_STA', name: 'Health status' },
+                { id: 'HEA_EMPTY', name: 'Empty subtopic' },
+              ],
+            },
+            {
+              id: 'SOC',
+              name: 'Society',
+              categories: [{ id: 'SOC_WEL', name: 'Well-being and beyond GDP' }],
+            },
+            {
+              id: 'TRD',
+              name: 'Trade',
+              categories: [
+                {
+                  id: 'TRD_MRK',
+                  name: 'Agricultural trade and markets',
+                  categories: [
+                    {
+                      id: 'TRD_MRK_OUT',
+                      name: 'Agricultural market outlook (OECD-FAO Agricultural Outlook)',
+                    },
+                  ],
+                },
+              ],
+            },
+          ],
+        },
+      ],
+    },
+  };
+
+  const TOPICS_CATALOG = {
+    data: {
+      dataflows: [
+        {
+          ...catalogFlow(
+            'OECD.ELS.HD',
+            'DSD_HEALTH_STAT@DF_HOSP',
+            'Hospital aggregates',
+            'Beds and discharges.',
+          ),
+          version: '1.0',
+        },
+        {
+          ...catalogFlow(
+            'OECD.SDD.NAD',
+            'DSD_PENS_GNF@DF_PENS_GNF',
+            'Government pension obligations',
+          ),
+          version: '1.0',
+        },
+        {
+          ...catalogFlow('OECD.DAF.FIN', 'DSD_PENS_FIN@DF_PENS_FIN', 'Funded pension assets'),
+          version: '1.0',
+        },
+        {
+          ...catalogFlow('OECD.TAD.ATM', 'DSD_AGRI_OUT@DF_AGRI_OUT', 'Cereal projections'),
+          version: '1.0',
+        },
+        {
+          ...catalogFlow('OECD.TAD.TRD', 'DSD_TRD_OUT@DF_TRD_OUT', 'Meat trade projections'),
+          version: '1.0',
+        },
+        {
+          ...catalogFlow('OECD.CFE.EDS', 'DSD_FUA_CLIM@DF_DROUGHT', 'Drought in cities'),
+          version: '1.6',
+        },
+        {
+          ...catalogFlow('OECD.WISE.WDP', 'DSD_WEL@DF_WEL', 'Life satisfaction index'),
+          version: '1.0',
+        },
+        {
+          ...catalogFlow('OECD.SDD.NAD', 'DSD_UNCAT@DF_UNCAT', 'Uncategorized macro table'),
+          version: '1.0',
+        },
+      ],
+    },
+  };
+
+  const TOPICS_CATEGORISATIONS = {
+    data: {
+      categorisations: [
+        {
+          source:
+            'urn:sdmx:org.sdmx.infomodel.datastructure.Dataflow=OECD.ELS.HD:DSD_HEALTH_STAT@DF_HOSP(1.0)',
+          target:
+            'urn:sdmx:org.sdmx.infomodel.categoryscheme.Category=OECD:OECDCS1(5.4).HEA.HEA_STA',
+        },
+        {
+          source:
+            'urn:sdmx:org.sdmx.infomodel.datastructure.Dataflow=OECD.SDD.NAD:DSD_PENS_GNF@DF_PENS_GNF(1.0)',
+          target:
+            'urn:sdmx:org.sdmx.infomodel.categoryscheme.Category=OECD:OECDCS1(5.4).ECO.ECO_NAD.ECO_NAD_GNF.ECO_NAD_GNF_PNS',
+        },
+        {
+          source:
+            'urn:sdmx:org.sdmx.infomodel.datastructure.Dataflow=OECD.DAF.FIN:DSD_PENS_FIN@DF_PENS_FIN(1.0)',
+          target:
+            'urn:sdmx:org.sdmx.infomodel.categoryscheme.Category=OECD:OECDCS1(5.4).FIN.FIN_PIN.FIN_PIN_PEN',
+        },
+        {
+          source:
+            'urn:sdmx:org.sdmx.infomodel.datastructure.Dataflow=OECD.TAD.ATM:DSD_AGRI_OUT@DF_AGRI_OUT(1.0)',
+          target:
+            'urn:sdmx:org.sdmx.infomodel.categoryscheme.Category=OECD:OECDCS1(5.4).AGR.AGR_TRD.AGR_TRD_OUT',
+        },
+        {
+          source:
+            'urn:sdmx:org.sdmx.infomodel.datastructure.Dataflow=OECD.TAD.TRD:DSD_TRD_OUT@DF_TRD_OUT(1.0)',
+          target:
+            'urn:sdmx:org.sdmx.infomodel.categoryscheme.Category=OECD:OECDCS1(5.4).TRD.TRD_MRK.TRD_MRK_OUT',
+        },
+        {
+          source:
+            'urn:sdmx:org.sdmx.infomodel.datastructure.Dataflow=OECD.CFE.EDS:DSD_FUA_CLIM@DF_DROUGHT(1.2)',
+          target: 'urn:sdmx:org.sdmx.infomodel.categoryscheme.Category=OECD:OECDCS1(5.4).TRD',
+        },
+        {
+          source:
+            'urn:sdmx:org.sdmx.infomodel.datastructure.Dataflow=OECD.CFE.EDS:DSD_FUA_CLIM@DF_DROUGHT(1.4)',
+          target:
+            'urn:sdmx:org.sdmx.infomodel.categoryscheme.Category=OECD:OECDCS1(5.4).GEO.GEO_URB',
+        },
+        {
+          source:
+            'urn:sdmx:org.sdmx.infomodel.datastructure.Dataflow=OECD.WISE.WDP:DSD_WEL@DF_WEL(1.0)',
+          target:
+            'urn:sdmx:org.sdmx.infomodel.categoryscheme.Category=OECD:OECDCS1(5.4).SOC.SOC_WEL',
+        },
+      ],
+    },
+  };
+
+  const http = createFetchMock();
+
+  beforeEach(() => {
+    http.reset();
+    http.install();
+    process.env.OECD_BASE_URL = FAKE_BASE;
+    process.env.OECD_TIMEOUT_MS = '5000';
+    initStructureService();
+    http.route(
+      { match: `${FAKE_BASE}/dataflow`, respond: () => cacheableJson(TOPICS_CATALOG) },
+      {
+        match: `${FAKE_BASE}/categoryscheme/OECD/OECDCS1`,
+        respond: () =>
+          Response.json(TOPICS_SCHEME, { headers: { 'cache-control': 'public,max-age=7200' } }),
+      },
+      {
+        match: `${FAKE_BASE}/categorisation/all`,
+        respond: () =>
+          Response.json(TOPICS_CATEGORISATIONS, {
+            headers: { 'cache-control': 'public,max-age=7200' },
+          }),
+      },
+    );
+  });
+
+  afterEach(() => {
+    http.restore();
+  });
+
+  it('filters by dotted path across all 4 levels and by folded topic name, including descendants', async () => {
+    // Parent level 1 -> includes level 4 descendant DF_PENS_GNF
+    const eco = await runToolContract(oecdSearchDatasets, { topic: 'eco' });
+    expect(eco.isError).toBeFalsy();
+    expect(eco.structuredContent).toMatchObject({
+      dataflows: [
+        {
+          flow_ref: 'OECD.SDD.NAD,DSD_PENS_GNF@DF_PENS_GNF',
+          topics: [{ path: 'ECO.ECO_NAD.ECO_NAD_GNF.ECO_NAD_GNF_PNS', name: 'Pensions' }],
+        },
+      ],
+      total_matches: 1,
+    });
+    const ecoText = eco.content.map((b) => (b as { text?: string }).text ?? '').join('\n');
+    expect(ecoText).toContain('Pensions (ECO.ECO_NAD.ECO_NAD_GNF.ECO_NAD_GNF_PNS)');
+    // Discloses uncategorized flows excluded (1 of 8)
+    expect((eco.structuredContent as { notice?: string }).notice).toContain('1 of 8');
+
+    // Folded name with dash variant matches SOC.SOC_WEL
+    const wellBeing = await runToolContract(oecdSearchDatasets, {
+      topic: 'well–being and beyond gdp',
+    });
+    expect(wellBeing.structuredContent).toMatchObject({
+      dataflows: [{ flow_ref: 'OECD.WISE.WDP,DSD_WEL@DF_WEL' }],
+      total_matches: 1,
+    });
+
+    // Version fallback: DF_DROUGHT 1.6 -> 1.4 -> GEO.GEO_URB (NOT 1.2 -> TRD)
+    const geo = await runToolContract(oecdSearchDatasets, { topic: 'GEO.GEO_URB' });
+    expect(geo.structuredContent).toMatchObject({
+      dataflows: [
+        {
+          flow_ref: 'OECD.CFE.EDS,DSD_FUA_CLIM@DF_DROUGHT',
+          topics: [{ path: 'GEO.GEO_URB', name: 'Cities and functional urban areas' }],
+        },
+      ],
+    });
+    const trd = await runToolContract(oecdSearchDatasets, { topic: 'TRD' });
+    expect(
+      (trd.structuredContent as { dataflows: Array<{ flow_ref: string }> }).dataflows.map(
+        (d) => d.flow_ref,
+      ),
+    ).toEqual(['OECD.TAD.TRD,DSD_TRD_OUT@DF_TRD_OUT']);
+
+    // Blank topic is treated as unset and omits topics on uncategorized flows
+    const blank = await runToolContract(oecdSearchDatasets, {
+      topic: '   ',
+      query: 'uncategorized',
+    });
+    expect(blank.structuredContent).toMatchObject({
+      dataflows: [{ flow_ref: 'OECD.SDD.NAD,DSD_UNCAT@DF_UNCAT' }],
+    });
+    expect(
+      (blank.structuredContent as { dataflows: Array<Record<string, unknown>> }).dataflows[0],
+    ).not.toHaveProperty('topics');
+  });
+
+  it('matches all paths for repeated folded topic names and discloses them in notice alongside other notices', async () => {
+    const pensions = await runToolContract(oecdSearchDatasets, { topic: 'Pensions' });
+    expect(pensions.isError).toBeFalsy();
+    const structured = pensions.structuredContent as {
+      dataflows: Array<{ flow_ref: string }>;
+      notice?: string;
+    };
+    expect(structured.dataflows.map((d) => d.flow_ref)).toEqual([
+      'OECD.SDD.NAD,DSD_PENS_GNF@DF_PENS_GNF',
+      'OECD.DAF.FIN,DSD_PENS_FIN@DF_PENS_FIN',
+    ]);
+    expect(structured.notice).toContain('ECO.ECO_NAD.ECO_NAD_GNF.ECO_NAD_GNF_PNS');
+    expect(structured.notice).toContain('ECO.ECO_NAD.ECO_NAD_FBS.ECO_NAD_FBS_PNS');
+    expect(structured.notice).toContain('FIN.FIN_PIN.FIN_PIN_PEN');
+    expect(structured.notice).toContain('1 of 8');
+
+    // Case-differing duplicate name
+    const outlook = await runToolContract(oecdSearchDatasets, {
+      topic: 'Agricultural market outlook (OECD-FAO agricultural outlook)',
+    });
+    expect(
+      (outlook.structuredContent as { dataflows: Array<{ flow_ref: string }> }).dataflows.map(
+        (d) => d.flow_ref,
+      ),
+    ).toEqual(['OECD.TAD.ATM,DSD_AGRI_OUT@DF_AGRI_OUT', 'OECD.TAD.TRD,DSD_TRD_OUT@DF_TRD_OUT']);
+    const outlookNotice = (outlook.structuredContent as { notice?: string }).notice ?? '';
+    expect(outlookNotice).toContain('AGR.AGR_TRD.AGR_TRD_OUT');
+    expect(outlookNotice).toContain('TRD.TRD_MRK.TRD_MRK_OUT');
+  });
+
+  it('never matches topic names via query', async () => {
+    const { error } = await toolWireFailure(oecdSearchDatasets, { query: 'Society' });
+    expect(error).toMatchObject({
+      code: JsonRpcErrorCode.NotFound,
+      data: { reason: 'no_match' },
+    });
+  });
+
+  it('fails topic_not_found listing top-level topics for unknown topic, and no_match for empty valid topic', async () => {
+    const unknown = await toolWireFailure(oecdSearchDatasets, { topic: 'NotARealTopic' });
+    expect(unknown.error).toMatchObject({
+      code: JsonRpcErrorCode.NotFound,
+      data: {
+        reason: 'topic_not_found',
+        recovery: { hint: declaredRecovery(oecdSearchDatasets, 'topic_not_found') },
+      },
+    });
+    for (const expected of [
+      'AGR (Agriculture and fisheries)',
+      'ECO (Economy)',
+      'HEA (Health)',
+      'SOC (Society)',
+      'TRD (Trade)',
+    ]) {
+      expect(unknown.error.message).toContain(expected);
+      expect(unknown.text).toContain(expected);
+    }
+
+    const emptyTopic = await toolWireFailure(oecdSearchDatasets, { topic: 'HEA.HEA_EMPTY' });
+    expect(emptyTopic.error).toMatchObject({
+      code: JsonRpcErrorCode.NotFound,
+      data: { reason: 'no_match' },
+    });
+    expect(emptyTopic.error.data).not.toHaveProperty('word_matches');
+
+    // Multi-word query failing within a non-empty topic carries topic-scoped word_matches
+    const topicMiss = await toolWireFailure(oecdSearchDatasets, {
+      topic: 'HEA',
+      query: 'hospital missingword',
+    });
+    expect(topicMiss.error.data).toMatchObject({
+      reason: 'no_match',
+      word_matches: [
+        { word: 'hospital', count: 1 },
+        { word: 'missingword', count: 0 },
+      ],
+    });
+    expect(topicMiss.error.message).toContain('HEA');
+  });
+
+  it('degrades gracefully without topic when topic reads fail, and surfaces failures when topic is set', async () => {
+    http.reset();
+    http.route(
+      { match: `${FAKE_BASE}/dataflow`, respond: () => Response.json(TOPICS_CATALOG) },
+      {
+        match: `${FAKE_BASE}/categoryscheme/OECD/OECDCS1`,
+        respond: () => new Response('throttled', { status: 429, headers: { 'retry-after': '99' } }),
+      },
+      {
+        match: `${FAKE_BASE}/categorisation/all`,
+        respond: () => new Response('unavailable', { status: 503 }),
+      },
+    );
+
+    const degraded = await runToolContract(oecdSearchDatasets, { query: 'hospital' });
+    expect(degraded.isError).toBeFalsy();
+    const structured = degraded.structuredContent as {
+      dataflows: Array<Record<string, unknown>>;
+      notice?: string;
+    };
+    expect(structured.dataflows).toHaveLength(1);
+    expect(structured.dataflows[0]).not.toHaveProperty('topics');
+    expect(structured.notice).toMatch(/topic/i);
+
+    // With topic specified, failure is required and surfaces via upstreamRefusal (not degraded)
+    const required = await toolWireFailure(oecdSearchDatasets, { topic: 'HEA' });
+    expect(required.error.code).toBe(JsonRpcErrorCode.RateLimited);
+    expect(required.error.data.reason).toBe('rate_limited');
+  });
+
+  it('does not misclassify a categoryscheme 404 as agency_not_found when topic and agency_id are both set', async () => {
+    http.reset();
+    http.route(
+      {
+        match: `${FAKE_BASE}/dataflow/OECD.ELS.HD`,
+        respond: () =>
+          Response.json({
+            data: {
+              dataflows: TOPICS_CATALOG.data.dataflows.filter((f) => f.agencyID === 'OECD.ELS.HD'),
+            },
+          }),
+      },
+      {
+        match: `${FAKE_BASE}/categoryscheme/OECD/OECDCS1`,
+        respond: () => new Response('Not Found', { status: 404 }),
+      },
+      {
+        match: `${FAKE_BASE}/categorisation/all`,
+        respond: () => Response.json(TOPICS_CATEGORISATIONS),
+      },
+    );
+
+    const { error } = await toolWireFailure(oecdSearchDatasets, {
+      agency_id: 'OECD.ELS.HD',
+      topic: 'HEA',
+    });
+    expect(error.data.reason).toBe('upstream_error');
+    expect(error.message).toContain('HTTP 404');
+  });
+
+  it('caps best-effort topic stalls at 5s and propagates caller abort without degrading', async () => {
+    vi.useFakeTimers({ now: 0 });
+    try {
+      http.reset();
+      http.route(
+        { match: `${FAKE_BASE}/dataflow`, respond: () => Response.json(TOPICS_CATALOG) },
+        { match: `${FAKE_BASE}/categoryscheme/OECD/OECDCS1`, respond: stall },
+        { match: `${FAKE_BASE}/categorisation/all`, respond: stall },
+      );
+      initStructureService();
+
+      const call = observe(runToolContract(oecdSearchDatasets, { query: 'hospital' }));
+      const { outcome, pendingBefore } = await runUntil(call, 5_000);
+      expect(pendingBefore).toBe(true);
+      expect(call.settledAtMs).toBe(5_000);
+      expect(outcome.status).toBe('fulfilled');
+      if (outcome.status === 'fulfilled') {
+        expect(outcome.value.isError).toBeFalsy();
+        expect((outcome.value.structuredContent as { notice?: string }).notice).toMatch(/topic/i);
+      }
+
+      // Caller abort while best-effort topics are stalled MUST reject with RequestCancelled
+      const caller = new AbortController();
+      const ctx = createMockContext({ errors: oecdSearchDatasets.errors, signal: caller.signal });
+      const aborted = observe(
+        Promise.resolve(
+          oecdSearchDatasets.handler(oecdSearchDatasets.input.parse({ query: 'hospital' }), ctx),
+        ),
+      );
+      await vi.advanceTimersByTimeAsync(100);
+      caller.abort();
+      await vi.advanceTimersByTimeAsync(0);
+      expect(await aborted.outcome).toMatchObject({
+        status: 'rejected',
+        reason: { code: JsonRpcErrorCode.RequestCancelled },
+      });
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('combines topic with query (keyword and exact ID), agency_id, limit clamp, offset, and joined notices', async () => {
+    http.route({
+      match: `${FAKE_BASE}/dataflow/OECD.SDD.NAD`,
+      respond: () =>
+        cacheableJson({
+          data: {
+            dataflows: TOPICS_CATALOG.data.dataflows.filter((f) => f.agencyID === 'OECD.SDD.NAD'),
+          },
+        }),
+    });
+
+    // topic + agency_id + keyword query
+    const combined = await runToolContract(oecdSearchDatasets, {
+      topic: 'Pensions',
+      agency_id: 'OECD.SDD.NAD',
+      query: 'obligations',
+    });
+    expect(combined.isError).toBeFalsy();
+    expect(combined.structuredContent).toMatchObject({
+      dataflows: [{ flow_ref: 'OECD.SDD.NAD,DSD_PENS_GNF@DF_PENS_GNF', matched_in: 'name' }],
+      total_matches: 1,
+    });
+
+    // topic + exact ID lookup
+    const exactId = await runToolContract(oecdSearchDatasets, {
+      topic: 'HEA',
+      query: 'DF_HOSP',
+    });
+    expect(exactId.isError).toBeFalsy();
+    expect(exactId.structuredContent).toMatchObject({
+      dataflows: [{ flow_ref: 'OECD.ELS.HD,DSD_HEALTH_STAT@DF_HOSP' }],
+      total_matches: 1,
+    });
+    expect(
+      (exactId.structuredContent as { dataflows: Array<Record<string, unknown>> }).dataflows[0],
+    ).not.toHaveProperty('matched_in');
+
+    // topic + limit clamp + repeated name + uncategorized count -> all three joined in one notice
+    const joined = await runToolContract(oecdSearchDatasets, {
+      topic: 'Pensions',
+      limit: 5000,
+    });
+    expect(joined.isError).toBeFalsy();
+    const joinedNotice = (joined.structuredContent as { notice?: string }).notice ?? '';
+    expect(joinedNotice).toContain(
+      '`limit` 5000 is above the per-call maximum of 2000; served 2000.',
+    );
+    expect(joinedNotice).toContain('ECO.ECO_NAD.ECO_NAD_GNF.ECO_NAD_GNF_PNS');
+    expect(joinedNotice).toContain('1 of 8');
+
+    // topic + offset past end returns empty page (not no_match)
+    const pastEnd = await runToolContract(oecdSearchDatasets, {
+      topic: 'Pensions',
+      offset: 10,
+    });
+    expect(pastEnd.isError).toBeFalsy();
+    expect(pastEnd.structuredContent).toMatchObject({
+      dataflows: [],
+      result_count: 0,
+      total_matches: 2,
+      offset: 10,
+    });
+  });
+
+  it('skips optional topic reads for agency_id "OECD" when topic is unset, and degrades on unreadable topic body', async () => {
+    http.reset();
+    http.route(
+      {
+        match: `${FAKE_BASE}/archive/rest/dataflow/OECD/all/latest`,
+        respond: () =>
+          Response.json({
+            data: {
+              dataflows: [catalogFlow('OECD', 'DF_EO83_OUTLOOK83', 'Archived outlook')],
+            },
+          }),
+      },
+      { match: `${FAKE_BASE}/dataflow`, respond: () => Response.json(TOPICS_CATALOG) },
+      {
+        match: `${FAKE_BASE}/categoryscheme/OECD/OECDCS1`,
+        respond: () =>
+          new Response('<html><body>not json</body></html>', {
+            status: 200,
+            headers: { 'content-type': 'text/html' },
+          }),
+      },
+      {
+        match: `${FAKE_BASE}/categorisation/all`,
+        respond: () => Response.json(TOPICS_CATEGORISATIONS),
+      },
+    );
+
+    const archived = await runToolContract(oecdSearchDatasets, { agency_id: 'OECD' });
+    expect(archived.isError).toBeFalsy();
+    expect(http.calls.map((c) => c.request.url)).toEqual([
+      `${FAKE_BASE}/archive/rest/dataflow/OECD/all/latest`,
+    ]);
+    expect(archived.structuredContent).toMatchObject({
+      dataflows: [{ flow_ref: 'OECD,DF_EO83_OUTLOOK83', archived: true }],
+    });
+    expect(archived.structuredContent).not.toHaveProperty('notice');
+
+    // Unreadable topic body degrades without topic, and surfaces upstream_unreadable with topic
+    const degraded = await runToolContract(oecdSearchDatasets, { query: 'hospital' });
+    expect(degraded.isError).toBeFalsy();
+    expect((degraded.structuredContent as { notice?: string }).notice).toMatch(/topic/i);
+
+    const required = await toolWireFailure(oecdSearchDatasets, { topic: 'HEA' });
+    expect(required.error.data.reason).toBe('upstream_unreadable');
+  });
+
+  it('escapes Markdown metacharacters in topic names and paths in format()', () => {
+    const blocks = oecdSearchDatasets.format!({
+      dataflows: [
+        {
+          flow_ref: 'OECD.ELS.HD,DSD_HEALTH@DF_HEALTH',
+          agency_id: 'OECD.ELS.HD',
+          name: 'Health indicators',
+          topics: [{ path: 'HEA.A*B*', name: 'Health [status](https://evil.example) *bold*' }],
+        },
+      ],
+      result_count: 1,
+      total_matches: 1,
+      offset: 0,
+      source: 'OECD',
+    });
+    const text = (blocks[0] as { text: string }).text;
+    expect(text).toContain('Topics:');
+    expect(text).toContain('\\[status\\]');
+    expect(text).toContain('\\*bold\\*');
+    expect(text).toContain('HEA.A\\*B\\*');
+  });
+});
+
+// ── Archived OECD dataflows (#95) ─────────────────────────────────────────────
+
+describe('oecdSearchDatasets archived dataflows (#95)', () => {
+  const ARCHIVE_URL = `${FAKE_BASE}/archive/rest/dataflow/OECD/all/latest`;
+
+  const PUBLIC_CATALOG = {
+    data: {
+      dataflows: [
+        catalogFlow(
+          'OECD.SDD.NAD',
+          'DSD_FIN_DASH@DF_7II_INDIC',
+          'Institutional investors indicators',
+          'Current financial index indicators.',
+        ),
+        catalogFlow(
+          'OECD.ECO.MAD',
+          'DSD_EO@DF_EO',
+          'Economic Outlook No 116 - November 2024',
+          'Longer current title covering economic outlook projections and life expectancy.',
+        ),
+        catalogFlow(
+          'OECD.DAF.INV',
+          'DSD_FDI@DF_FDI_FLOW_CTRY',
+          'FDI flows by counterpart area',
+          'Foreign direct investment flows; better comparability across OECD economies.',
+        ),
+        catalogFlow(
+          'OECD.SDD.TPS',
+          'DSD_LFS@DF_IALFS_UNE_M',
+          'Monthly unemployment rates',
+          'Contains outlook commentary in description only.',
+        ),
+      ],
+    },
+  };
+
+  const ARCHIVE_CATALOG = {
+    data: {
+      dataflows: [
+        {
+          agencyID: 'OECD',
+          id: 'DF_7II_INDIC',
+          version: '1.0',
+          name: 'Institutional investors indicators - archived',
+          structure:
+            'urn:sdmx:org.sdmx.infomodel.datastructure.DataStructure=OECD:DSD_7II_INDIC(1.0)',
+        },
+        {
+          agencyID: 'OECD',
+          id: 'DF_EO83_OUTLOOK83',
+          version: '1.0',
+          name: 'Economic Outlook',
+          structure:
+            'urn:sdmx:org.sdmx.infomodel.datastructure.DataStructure=OECD:DSD_EO83_OUTLOOK83(1.0)',
+        },
+        {
+          agencyID: 'OECD',
+          id: 'DF_FDI_FLOW_PARTNER',
+          version: '1.0',
+          name: 'FDI flows by partner country',
+          structure:
+            'urn:sdmx:org.sdmx.infomodel.datastructure.DataStructure=OECD:DSD_FDI_FLOW_PARTNER(1.0)',
+        },
+        {
+          agencyID: 'OECD',
+          id: 'DF_BLI',
+          version: '1.0',
+          name: 'Better Life Index',
+          structure: 'urn:sdmx:org.sdmx.infomodel.datastructure.DataStructure=OECD:DSD_BLI(1.0)',
+        },
+        {
+          agencyID: 'OECD',
+          id: 'DF_BLI2017',
+          version: '1.0',
+          name: 'Better Life Index - Edition 2017',
+          structure:
+            'urn:sdmx:org.sdmx.infomodel.datastructure.DataStructure=OECD:DSD_BLI2017(1.0)',
+        },
+      ],
+    },
+  };
+
+  const TOPICS_SCHEME = {
+    data: {
+      categorySchemes: [
+        {
+          id: 'OECDCS1',
+          agencyID: 'OECD',
+          version: '5.4',
+          categories: [{ id: 'ECO', name: 'Economy' }],
+        },
+      ],
+    },
+  };
+
+  const TOPICS_CATS = {
+    data: {
+      categorisations: [
+        {
+          id: 'CAT_EO',
+          source:
+            'urn:sdmx:org.sdmx.infomodel.datastructure.Dataflow=OECD.ECO.MAD:DSD_EO@DF_EO(1.0)',
+          target: 'urn:sdmx:org.sdmx.infomodel.categoryscheme.Category=OECD:OECDCS1(5.4).ECO',
+        },
+      ],
+    },
+  };
+
+  const http = createFetchMock();
+
+  function installDefaultRoutes() {
+    http.route(
+      { match: `${FAKE_BASE}/dataflow`, respond: () => cacheableJson(PUBLIC_CATALOG) },
+      {
+        match: `${FAKE_BASE}/dataflow/OECD.SDD.TPS`,
+        respond: () =>
+          cacheableJson({
+            data: {
+              dataflows: PUBLIC_CATALOG.data.dataflows.filter((d) => d.agencyID === 'OECD.SDD.TPS'),
+            },
+          }),
+      },
+      {
+        match: `${FAKE_BASE}/dataflow/OECD.NOPE`,
+        respond: () => new Response('No Results Found', { status: 404 }),
+      },
+      { match: ARCHIVE_URL, respond: () => cacheableJson(ARCHIVE_CATALOG) },
+      {
+        match: `${FAKE_BASE}/categoryscheme/OECD/OECDCS1`,
+        respond: () => cacheableJson(TOPICS_SCHEME),
+      },
+      { match: `${FAKE_BASE}/categorisation/all`, respond: () => cacheableJson(TOPICS_CATS) },
+    );
+  }
+
+  beforeEach(() => {
+    http.reset();
+    http.install();
+    process.env.OECD_BASE_URL = FAKE_BASE;
+    process.env.OECD_TIMEOUT_MS = '5000';
+    initStructureService();
+    installDefaultRoutes();
+  });
+
+  afterEach(() => {
+    http.restore();
+    vi.useRealTimers();
+  });
+
+  it('issues 0 archive requests by default when current catalog matches, and omits archived on current rows', async () => {
+    const res = await runToolContract(oecdSearchDatasets, { query: 'DF_7II_INDIC' });
+    expect(res.isError).toBeFalsy();
+    expect(http.calls.filter((c) => c.request.url === ARCHIVE_URL)).toHaveLength(0);
+    const sc = res.structuredContent as { dataflows: Array<Record<string, unknown>> };
+    expect(sc.dataflows).toHaveLength(1);
+    expect(sc.dataflows[0]).toMatchObject({ flow_ref: 'OECD.SDD.NAD,DSD_FIN_DASH@DF_7II_INDIC' });
+    expect(sc.dataflows[0]).not.toHaveProperty('archived');
+  });
+
+  it('always ranks current rows before archived rows across blank listings, shared exact IDs, and keyword searches', async () => {
+    // 1. Blank listing + pagination crossing current -> archived boundary
+    const blank = await runToolContract(oecdSearchDatasets, {
+      include_archived: true,
+      offset: 3,
+      limit: 3,
+    });
+    expect(blank.isError).toBeFalsy();
+    const blankSc = blank.structuredContent as {
+      dataflows: Array<{ archived?: boolean; flow_ref: string }>;
+      total_matches: number;
+    };
+    expect(blankSc.total_matches).toBe(9);
+    expect(blankSc.dataflows.map((d) => [d.flow_ref, d.archived])).toEqual([
+      ['OECD.SDD.TPS,DSD_LFS@DF_IALFS_UNE_M', undefined],
+      ['OECD,DF_7II_INDIC', true],
+      ['OECD,DF_EO83_OUTLOOK83', true],
+    ]);
+    const blankText = blank.content.map((b) => (b as { text?: string }).text ?? '').join('\n');
+    expect(blankText).toContain('**OECD,DF_7II_INDIC** [archived]');
+    expect(blankText).not.toContain('**OECD.SDD.TPS,DSD_LFS@DF_IALFS_UNE_M** [archived]');
+
+    // 2. Shared {df_id} exact lookup ranks current ahead of archived
+    const sharedId = await runToolContract(oecdSearchDatasets, {
+      query: 'DF_7II_INDIC',
+      include_archived: true,
+    });
+    const sharedSc = sharedId.structuredContent as {
+      dataflows: Array<{ archived?: boolean; flow_ref: string }>;
+    };
+    expect(sharedSc.dataflows.map((d) => [d.flow_ref, d.archived])).toEqual([
+      ['OECD.SDD.NAD,DSD_FIN_DASH@DF_7II_INDIC', undefined],
+      ['OECD,DF_7II_INDIC', true],
+    ]);
+
+    // 3. Keyword search ranks ALL current matches (even longer name or description-only) ahead of archived matches (even 0-uncovered name match)
+    const keyword = await runToolContract(oecdSearchDatasets, {
+      query: 'outlook',
+      include_archived: true,
+    });
+    const kwSc = keyword.structuredContent as {
+      dataflows: Array<{ archived?: boolean; flow_ref: string; matched_in?: string }>;
+    };
+    expect(kwSc.dataflows.map((d) => [d.flow_ref, d.archived, d.matched_in])).toEqual([
+      ['OECD.ECO.MAD,DSD_EO@DF_EO', undefined, 'both'],
+      ['OECD.SDD.TPS,DSD_LFS@DF_IALFS_UNE_M', undefined, 'description'],
+      ['OECD,DF_EO83_OUTLOOK83', true, 'name'],
+    ]);
+  });
+
+  it('routes agency_id "OECD" (any case) directly to archive with 1 request (0 public, 0 topics) regardless of include_archived, while keeping unknown agencies agency_not_found', async () => {
+    const res = await runToolContract(oecdSearchDatasets, {
+      agency_id: 'oecd',
+      query: 'DF_FDI_FLOW_PARTNER',
+    });
+    expect(res.isError).toBeFalsy();
+    expect(http.calls.map((c) => c.request.url)).toEqual([ARCHIVE_URL]);
+    expect(res.structuredContent).toMatchObject({
+      dataflows: [
+        {
+          flow_ref: 'OECD,DF_FDI_FLOW_PARTNER',
+          agency_id: 'OECD',
+          archived: true,
+          name: 'FDI flows by partner country',
+        },
+      ],
+      total_matches: 1,
+    });
+
+    // include_archived: true on active non-OECD agency issues 0 archive requests
+    const callsBeforeActive = http.calls.length;
+    const activeAgency = await runToolContract(oecdSearchDatasets, {
+      agency_id: 'OECD.SDD.TPS',
+      include_archived: true,
+    });
+    expect(activeAgency.isError).toBeFalsy();
+    expect(
+      http.calls.slice(callsBeforeActive).filter((c) => c.request.url === ARCHIVE_URL),
+    ).toHaveLength(0);
+
+    // Other unknown agencies still fail agency_not_found
+    const unknown = await toolWireFailure(oecdSearchDatasets, { agency_id: 'OECD.NOPE' });
+    expect(unknown.error.data.reason).toBe('agency_not_found');
+  });
+
+  it('handles topic combinations with include_archived and agency_id "OECD"', async () => {
+    // include_archived + topic counts uncategorized archive flows cleanly
+    const withTopic = await runToolContract(oecdSearchDatasets, {
+      include_archived: true,
+      topic: 'ECO',
+    });
+    expect(withTopic.isError).toBeFalsy();
+    expect(withTopic.structuredContent).toMatchObject({
+      dataflows: [{ flow_ref: 'OECD.ECO.MAD,DSD_EO@DF_EO' }],
+      total_matches: 1,
+    });
+    expect((withTopic.structuredContent as { notice?: string }).notice).toContain('8 of 9');
+
+    // agency_id "OECD" + valid topic -> no_match explaining uncategorized scope (with and without query)
+    const oecdTopic = await toolWireFailure(oecdSearchDatasets, {
+      agency_id: 'OECD',
+      topic: 'ECO',
+    });
+    expect(oecdTopic.error.data.reason).toBe('no_match');
+    expect(oecdTopic.error.data).not.toHaveProperty('archived_matches');
+    expect(oecdTopic.text).toContain('no OECD topic');
+    expect(oecdTopic.text).toContain('omit topic');
+
+    const oecdTopicQuery = await toolWireFailure(oecdSearchDatasets, {
+      agency_id: 'OECD',
+      topic: 'ECO',
+      query: 'outlook',
+    });
+    expect(oecdTopicQuery.error.data.reason).toBe('no_match');
+    expect(oecdTopicQuery.text).toContain('no OECD topic');
+    expect(oecdTopicQuery.text).toContain('omit topic');
+
+    // agency_id "OECD" + unknown topic -> topic_not_found with top_topics
+    const oecdBadTopic = await toolWireFailure(oecdSearchDatasets, {
+      agency_id: 'OECD',
+      topic: 'NONEXISTENT',
+    });
+    expect(oecdBadTopic.error.data.reason).toBe('topic_not_found');
+    expect(oecdBadTopic.error.data.top_topics).toEqual([{ path: 'ECO', name: 'Economy' }]);
+  });
+
+  it('reports archived_matches on no_match for exact archived IDs and composes cleanly with #97 word_matches for multi-word queries', async () => {
+    // Exact archived ID -> archived_matches: 1 (no word_matches)
+    const idMiss = await toolWireFailure(oecdSearchDatasets, { query: 'DF_FDI_FLOW_PARTNER' });
+    expect(idMiss.error).toMatchObject({
+      code: JsonRpcErrorCode.NotFound,
+      data: { reason: 'no_match', archived_matches: 1 },
+    });
+    expect(idMiss.error.data).not.toHaveProperty('word_matches');
+    expect(idMiss.error.message).toContain('1 archived dataflow matches');
+    expect(idMiss.error.message).toContain('include_archived: true');
+    expect(idMiss.text).toContain('include_archived: true');
+
+    // Multi-word archived hit -> composes BOTH word_matches (#97) AND archived_matches (#95)
+    const kwMiss = await toolWireFailure(oecdSearchDatasets, { query: 'Better Life Index' });
+    expect(kwMiss.error).toMatchObject({
+      code: JsonRpcErrorCode.NotFound,
+      data: {
+        reason: 'no_match',
+        archived_matches: 2,
+        word_matches: [
+          { word: 'better', count: 1 },
+          { word: 'life', count: 1 },
+          { word: 'index', count: 1 },
+        ],
+      },
+    });
+    expect(kwMiss.error.message).toContain('better 1, life 1, index 1');
+    expect(kwMiss.error.message).toContain('2 archived dataflows match');
+    expect(kwMiss.error.message).toContain('include_archived: true');
+
+    // Follow-up with include_archived: true succeeds and reuses warm archive cache (0 new archive fetches)
+    const callsBeforeFollowUp = http.calls.filter((c) => c.request.url === ARCHIVE_URL).length;
+    const found = await runToolContract(oecdSearchDatasets, {
+      query: 'DF_FDI_FLOW_PARTNER',
+      include_archived: true,
+    });
+    expect(found.isError).toBeFalsy();
+    expect(http.calls.filter((c) => c.request.url === ARCHIVE_URL)).toHaveLength(
+      callsBeforeFollowUp,
+    );
+    expect(found.structuredContent).toMatchObject({
+      dataflows: [{ flow_ref: 'OECD,DF_FDI_FLOW_PARTNER', archived: true }],
+    });
+  });
+
+  it('skips best-effort archive check on zero-token queries, scoped agency_id/topic, or include_archived: true', async () => {
+    for (const args of [
+      { query: '""' },
+      { query: '\u0301' },
+      { query: 'DF_FDI_FLOW_PARTNER', agency_id: 'OECD.SDD.TPS' },
+      { query: 'DF_FDI_FLOW_PARTNER', topic: 'ECO' },
+    ]) {
+      const callsBefore = http.calls.length;
+      const err = await toolWireFailure(oecdSearchDatasets, args);
+      expect(err.error.data.reason).toBe('no_match');
+      expect(err.error.data).not.toHaveProperty('archived_matches');
+      expect(
+        http.calls.slice(callsBefore).filter((c) => c.request.url === ARCHIVE_URL),
+      ).toHaveLength(0);
+    }
+  });
+
+  it('degrades cleanly on best-effort archive failure/timeout, propagates caller abort, and fails required include_archived reads', async () => {
+    // 1. Archive 503 during no_match degrades to plain no_match (keeping #97 word_matches)
+    http.reset();
+    http.route(
+      { match: `${FAKE_BASE}/dataflow`, respond: () => cacheableJson(PUBLIC_CATALOG) },
+      { match: ARCHIVE_URL, respond: () => new Response('Service Unavailable', { status: 503 }) },
+      {
+        match: `${FAKE_BASE}/categoryscheme/OECD/OECDCS1`,
+        respond: () => cacheableJson(TOPICS_SCHEME),
+      },
+      { match: `${FAKE_BASE}/categorisation/all`, respond: () => cacheableJson(TOPICS_CATS) },
+    );
+
+    const degraded = await toolWireFailure(oecdSearchDatasets, { query: 'Better Life Index' });
+    expect(degraded.error.data.reason).toBe('no_match');
+    expect(degraded.error.data).not.toHaveProperty('archived_matches');
+    expect(degraded.error.data.word_matches).toBeDefined();
+    // Best-effort check used attempts: 'once' (exactly 1 archive request, no retries)
+    expect(http.calls.filter((c) => c.request.url === ARCHIVE_URL)).toHaveLength(1);
+
+    // 2. Required include_archived: true surfaces upstream_unavailable (with retries) when archive 503s
+    vi.useFakeTimers({ now: 0 });
+    initStructureService();
+    http.reset();
+    http.route(
+      { match: `${FAKE_BASE}/dataflow`, respond: () => cacheableJson(PUBLIC_CATALOG) },
+      { match: ARCHIVE_URL, respond: () => new Response('Service Unavailable', { status: 503 }) },
+      {
+        match: `${FAKE_BASE}/categoryscheme/OECD/OECDCS1`,
+        respond: () => cacheableJson(TOPICS_SCHEME),
+      },
+      { match: `${FAKE_BASE}/categorisation/all`, respond: () => cacheableJson(TOPICS_CATS) },
+    );
+    const reqFailed = await onFakeTime(() =>
+      toolWireFailure(oecdSearchDatasets, { query: 'outlook', include_archived: true }),
+    );
+    expect(reqFailed.error).toBeUndefined();
+    expect(reqFailed.value?.error.data.reason).toBe('upstream_unavailable');
+    expect(http.calls.filter((c) => c.request.url === ARCHIVE_URL).length).toBeGreaterThan(1);
+
+    // 3. Stalled archive on best-effort no_match degrades after the 3 s cap
+    initStructureService();
+    http.reset();
+    http.route(
+      { match: `${FAKE_BASE}/dataflow`, respond: () => cacheableJson(PUBLIC_CATALOG) },
+      { match: ARCHIVE_URL, respond: (req) => stall(req) },
+      {
+        match: `${FAKE_BASE}/categoryscheme/OECD/OECDCS1`,
+        respond: () => cacheableJson(TOPICS_SCHEME),
+      },
+      { match: `${FAKE_BASE}/categorisation/all`, respond: () => cacheableJson(TOPICS_CATS) },
+    );
+    const stalledDegraded = await onFakeTime(() =>
+      toolWireFailure(oecdSearchDatasets, { query: 'DF_FDI_FLOW_PARTNER' }),
+    );
+    expect(stalledDegraded.error).toBeUndefined();
+    expect(stalledDegraded.value?.error.data.reason).toBe('no_match');
+    expect(stalledDegraded.value?.error.data).not.toHaveProperty('archived_matches');
+
+    // 4. Caller abort during best-effort no_match archive check propagates RequestCancelled
+    initStructureService();
+    http.reset();
+    http.route(
+      { match: `${FAKE_BASE}/dataflow`, respond: () => cacheableJson(PUBLIC_CATALOG) },
+      { match: ARCHIVE_URL, respond: (req) => stall(req) },
+      {
+        match: `${FAKE_BASE}/categoryscheme/OECD/OECDCS1`,
+        respond: () => cacheableJson(TOPICS_SCHEME),
+      },
+      { match: `${FAKE_BASE}/categorisation/all`, respond: () => cacheableJson(TOPICS_CATS) },
+    );
+    const caller = new AbortController();
+    const ctx = createMockContext({
+      errors: oecdSearchDatasets.errors,
+      signal: caller.signal,
+    });
+    const aborted = observe(
+      Promise.resolve().then(() =>
+        oecdSearchDatasets.handler(
+          oecdSearchDatasets.input.parse({ query: 'DF_FDI_FLOW_PARTNER' }),
+          ctx,
+        ),
+      ),
+    );
+    await vi.advanceTimersByTimeAsync(100);
+    caller.abort();
+    await vi.advanceTimersByTimeAsync(10);
+    expect(await rejectionOf(aborted)).toMatchObject({ code: JsonRpcErrorCode.RequestCancelled });
   });
 });
