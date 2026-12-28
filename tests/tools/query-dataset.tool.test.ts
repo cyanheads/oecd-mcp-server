@@ -940,14 +940,67 @@ describe('oecdQueryDataset', () => {
     expect(failure.hint).toContain('7200 seconds');
     expect(failure.hint).toContain('fewer values per key segment');
     expect(output.structuredContent).toMatchObject({
-      error: { data: { reason: 'download_limit', retryable: true, retryAfter: '7200' } },
+      error: { data: { reason: 'download_limit', retryable: true, retryAfter: 7200 } },
     });
     expect(textOf(output.content)).toContain(failure.hint);
+    expect(textOf(output.content)).toContain(
+      '(reason download_limit · retryable · retry after 7200 s)',
+    );
     expect(http.calls).toHaveLength(1);
   });
 
-  it.each([undefined, '0'])(
-    'reports only a received wait header (%s) after ordinary retries',
+  it('surfaces a 1-second download quota wait with singular phrasing and numeric retryAfter on both surfaces', async () => {
+    vi.useFakeTimers();
+    try {
+      respond(
+        'You have exceeded the number of requests for data downloads or very large data ranges permitted in the OECD Data API.',
+        { headers: { 'Retry-After': '1' }, status: 429 },
+      );
+      const pending = runToolContract(oecdQueryDataset, { flow_ref: FLOW_REF, key: '' });
+      await vi.runAllTimersAsync();
+      const output = await pending;
+      const failure = failureOf(output);
+
+      expect(output.structuredContent).toMatchObject({
+        error: { data: { reason: 'download_limit', retryable: true, retryAfter: 1 } },
+      });
+      expect(failure.hint).toContain("OECD's Retry-After specifies 1 second.");
+      expect(textOf(output.content)).toContain(failure.hint);
+      expect(textOf(output.content)).toContain(
+        '(reason download_limit · retryable · retry after 1 s)',
+      );
+      expect(http.calls).toHaveLength(3);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('surfaces an HTTP-date Retry-After on download_limit as whole seconds on both surfaces', async () => {
+    vi.useFakeTimers({ now: Date.UTC(2026, 11, 28, 12, 0, 0) });
+    try {
+      respond(
+        'You have exceeded the number of requests for data downloads or very large data ranges permitted in the OECD Data API.',
+        { headers: { 'Retry-After': 'Mon, 28 Dec 2026 14:00:00 GMT' }, status: 429 },
+      );
+      const output = await runToolContract(oecdQueryDataset, { flow_ref: FLOW_REF, key: '' });
+      const failure = failureOf(output);
+
+      expect(output.structuredContent).toMatchObject({
+        error: { data: { reason: 'download_limit', retryable: true, retryAfter: 7200 } },
+      });
+      expect(failure.hint).toContain("OECD's Retry-After specifies 7200 seconds.");
+      expect(textOf(output.content)).toContain(failure.hint);
+      expect(textOf(output.content)).toContain(
+        '(reason download_limit · retryable · retry after 7200 s)',
+      );
+      expect(http.calls).toHaveLength(1);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it.each([undefined, '0', 'soon'])(
+    'reports only a valid received wait header (%s) after ordinary retries',
     async (retryAfter) => {
       vi.useFakeTimers();
       try {
@@ -963,11 +1016,15 @@ describe('oecdQueryDataset', () => {
         expect(error.data).toMatchObject({ reason: 'download_limit', retryable: true });
         expect(textOf(output.content)).toContain('reason download_limit · retryable');
         expect(failure.hint).toContain('hourly download quota');
-        if (retryAfter === undefined) {
-          expect(error.data).not.toHaveProperty('retryAfter');
-        } else {
-          expect(error.data.retryAfter).toBe(retryAfter);
+        if (retryAfter === '0') {
+          expect(error.data.retryAfter).toBe(0);
           expect(failure.hint).toContain('0 seconds');
+          expect(textOf(output.content)).toContain(
+            '(reason download_limit · retryable · retry after 0 s)',
+          );
+        } else {
+          expect(error.data).not.toHaveProperty('retryAfter');
+          expect(textOf(output.content)).not.toContain('retry after');
         }
         expect(http.calls).toHaveLength(3);
       } finally {
@@ -2492,6 +2549,71 @@ describe('oecdQueryDataset #54 key-length validation and inverted-period rejecti
     ]);
   });
 
+  it('#90: compares requested and observed codes case-insensitively and deduplicates case variants', async () => {
+    const mixedKey = 'Q..usa+CAN+zzz...B1GQ......G1.';
+    const singleLowerKey = 'Q..usa...B1GQ......G1.';
+    const singleMixedKey = 'Q..Usa...B1GQ......G1.';
+    const dupObservedKey = 'Q..usa+USA...B1GQ......G1.';
+    const dupMissingKey = 'Q..USA+zzz+ZZZ...B1GQ......G1.';
+    http.route(
+      {
+        match: DATAFLOW_URL,
+        respond: () =>
+          Response.json(NAMAIN_DSD, { headers: { 'cache-control': 'public,max-age=86400' } }),
+      },
+      { match: dataUrl(mixedKey), respond: () => Response.json(growth(2, (i) => i)) },
+      { match: dataUrl(singleLowerKey), respond: () => Response.json(growth(2, () => 1)) },
+      { match: dataUrl(singleMixedKey), respond: () => Response.json(growth(2, () => 1)) },
+      { match: dataUrl(dupObservedKey), respond: () => Response.json(growth(2, () => 1)) },
+      { match: dataUrl(dupMissingKey), respond: () => Response.json(growth(2, () => 1)) },
+    );
+
+    const mixed = await runToolContract(oecdQueryDataset, { flow_ref: FLOW, key: mixedKey });
+    expect(mixed.structuredContent).toMatchObject({
+      row_count: 2,
+      notice: 'No observations returned for `REF_AREA` codes `zzz`.',
+    });
+    expect(textOf(mixed.content)).not.toContain('`usa`');
+
+    for (const singleKey of [singleLowerKey, singleMixedKey, dupObservedKey]) {
+      const res = await runToolContract(oecdQueryDataset, { flow_ref: FLOW, key: singleKey });
+      expect(res.structuredContent).toMatchObject({
+        row_count: 2,
+        constant_columns: { REF_AREA: { code: 'USA', label: 'United States' } },
+      });
+      expect(res.structuredContent).not.toHaveProperty('notice');
+    }
+
+    const dupMissing = await runToolContract(oecdQueryDataset, {
+      flow_ref: FLOW,
+      key: dupMissingKey,
+    });
+    expect(dupMissing.structuredContent).toMatchObject({
+      row_count: 2,
+      notice: 'No observations returned for `REF_AREA` codes `zzz`.',
+    });
+  });
+
+  it('#90: case-insensitive matching runs on full decoded rows before spill preview slicing', async () => {
+    const key = 'Q..can+usa+zzz...B1GQ......G1.';
+    http.route(
+      { match: DATAFLOW_URL, respond: () => Response.json(NAMAIN_DSD) },
+      {
+        match: dataUrl(key),
+        respond: () => Response.json(growth(SPILL_ROWS, (i) => Number(i === SPILL_ROWS - 1))),
+      },
+    );
+    setCanvas(recordingCanvas('canvas-090') as never);
+
+    const result = await runToolContract(oecdQueryDataset, { flow_ref: FLOW, key });
+    expect(result.structuredContent).toMatchObject({
+      truncated: true,
+      notice: expect.stringContaining('No observations returned for `REF_AREA` codes `zzz`.'),
+    });
+    expect((result.structuredContent as { notice: string }).notice).not.toContain('`usa`');
+    expect((result.structuredContent as { notice: string }).notice).not.toContain('`can`');
+  });
+
   it('uses complete observation coordinates when the cached DSD belongs to an older edition', async () => {
     const key = 'Q..CAN+USA...B1GQ......G1.';
     const metadata = structuredClone(NAMAIN_DSD) as {
@@ -2718,7 +2840,7 @@ describe('oecdQueryDataset #54 key-length validation and inverted-period rejecti
     const output = await runToolContract(oecdQueryDataset, { flow_ref: FLOW, key: overlongKey });
     expect(output.isError).toBeUndefined();
     expect(output.structuredContent).toMatchObject({ query_key: trimmedKey });
-    expect(textOf(output.content)).toContain(`key=${trimmedKey}`);
+    expect(textOf(output.content)).toContain(`key=\`${trimmedKey}\``);
     // Cold: 1 structure call (no conceptscheme) + 1 trimmed data call.
     expect(http.calls.map((c) => c.request.url)).toEqual([DATAFLOW_URL, trimmedDataUrl]);
 
@@ -3307,5 +3429,279 @@ describe('oecdQueryDataset #74 #77 #78 #83 #86 #87', () => {
     expect(declaredRecovery(oecdQueryDataset, 'invalid_flow_ref')).toBe(
       'Obtain valid flow_ref values from oecd_search_datasets — search by the dataflow ID if you only lack the agency — and pass one unchanged, e.g. "OECD.SDD.NAD,DSD_NAAG@DF_NAAG_I".',
     );
+  });
+
+  it('#91: error responses render edge-underscore keys, diagnosis codes, and canvas IDs as code spans without backticking plain prose', async () => {
+    const sexDsd = {
+      data: {
+        dataStructures: [
+          {
+            id: 'DSD_SEX',
+            dataStructureComponents: {
+              dimensionList: {
+                dimensions: [
+                  { id: 'REF_AREA', position: 0 },
+                  { id: 'MEASURE', position: 1 },
+                  { id: 'SEX', position: 2 },
+                ],
+                timeDimensions: [{ id: 'TIME_PERIOD', position: 3 }],
+              },
+            },
+          },
+        ],
+      },
+    };
+    http.route(
+      { match: /\/dataflow\//, respond: () => Response.json(sexDsd) },
+      { match: /\/data\//, respond: () => new Response('NoResultsFound', { status: 404 }) },
+      {
+        match: /\/availableconstraint\/.*\/\.\._t/,
+        respond: () =>
+          Response.json({
+            data: {
+              contentConstraints: [
+                {
+                  annotations: [{ id: 'obs_count', title: '10', type: 'sdmx_metrics' }],
+                  cubeRegions: [{ isIncluded: true, keyValues: [{ id: 'SEX', values: ['_T'] }] }],
+                },
+              ],
+            },
+          }),
+      },
+      {
+        match: /\/availableconstraint\/.*\/a\.\./,
+        respond: () =>
+          Response.json({
+            data: {
+              contentConstraints: [
+                {
+                  annotations: [{ id: 'obs_count', title: '0', type: 'sdmx_metrics' }],
+                  cubeRegions: [
+                    { isIncluded: true, keyValues: [{ id: 'REF_AREA', values: ['USA'] }] },
+                  ],
+                },
+              ],
+            },
+          }),
+      },
+    );
+
+    // invalid_key with edge underscore vs plain word ("no")
+    const badKey = await toolWireFailure(oecdQueryDataset, {
+      flow_ref: FLOW_REF,
+      key: '.._t..*bad',
+    });
+    expect(badKey.error.data).toMatchObject({ reason: 'invalid_key' });
+    expect(badKey.text).toContain('"`.._t..*bad`"');
+    expect(badKey.text).not.toContain('\\_t');
+
+    const badShortKey = await toolWireFailure(oecdQueryDataset, {
+      flow_ref: FLOW_REF,
+      key: 'no',
+    });
+    expect(badShortKey.error.data).toMatchObject({ reason: 'invalid_key' });
+    expect(badShortKey.text).not.toContain('`no`');
+
+    // canvas_not_found with edge-underscore canvas_id
+    setCanvas({
+      acquire: vi
+        .fn()
+        .mockRejectedValue(
+          new (await import('@cyanheads/mcp-ts-core/errors')).McpError(
+            JsonRpcErrorCode.NotFound,
+            'Canvas not found',
+            { reason: 'canvas_not_found' },
+          ),
+        ),
+    } as never);
+    const missingCanvas = await toolWireFailure(oecdQueryDataset, {
+      flow_ref: FLOW_REF,
+      key: 'all',
+      canvas_id: 'kyGizjwz4_',
+    });
+    expect(missingCanvas.error.data).toMatchObject({ reason: 'canvas_not_found' });
+    expect(missingCanvas.text).toContain('"`kyGizjwz4_`"');
+    expect(missingCanvas.text).not.toContain('\\_');
+    setCanvas(undefined);
+
+    // no_results with edge-underscore key + diagnosis codes (_t / _T) vs plain code ("a")
+    const underscoreNoResults = await toolWireFailure(oecdQueryDataset, {
+      flow_ref: FLOW_REF,
+      key: '.._t',
+    });
+    expect(underscoreNoResults.error.data).toMatchObject({ reason: 'no_results' });
+    expect(underscoreNoResults.error.message).toContain('SEX "_t" matches "_T"');
+    expect(underscoreNoResults.text).toContain('"`.._t`"');
+    expect(underscoreNoResults.text).toContain('SEX "`_t`" matches "`_T`"');
+    expect(underscoreNoResults.text).not.toContain('\\_t');
+    expect(underscoreNoResults.text).not.toContain('\\_T');
+
+    const plainNoResults = await toolWireFailure(oecdQueryDataset, {
+      flow_ref: FLOW_REF,
+      key: 'a..',
+    });
+    expect(plainNoResults.error.data).toMatchObject({ reason: 'no_results' });
+    expect(plainNoResults.text).toContain('REF_AREA "a" has no data');
+    expect(plainNoResults.text).not.toContain('`a`');
+  });
+
+  it('#95: resolves archived OECD flows on explicit keys, wildcard all keys, and no_results diagnosis via /archive/rest', async () => {
+    const archiveRoot = `${FAKE_BASE}/archive/rest`;
+    const eo83Dsd = {
+      data: {
+        dataflows: [{ agencyID: 'OECD', id: 'DF_EO83_OUTLOOK83', version: '1.0' }],
+        dataStructures: [
+          {
+            id: 'DSD_EO83_OUTLOOK83',
+            dataStructureComponents: {
+              dimensionList: {
+                dimensions: [
+                  { id: 'LOCATION', position: 0 },
+                  { id: 'VARIABLE', position: 1 },
+                  { id: 'FREQUENCY', position: 2 },
+                ],
+                timeDimensions: [{ id: 'TIME_PERIOD', position: 3 }],
+              },
+            },
+          },
+        ],
+      },
+    };
+    const eo83Data = {
+      data: {
+        dataSets: [{ observations: { '0:0:0:0': [4.62, 0] } }],
+        structures: [
+          {
+            links: [
+              {
+                rel: 'datastructure',
+                urn: 'urn:sdmx:org.sdmx.infomodel.datastructure.Dataflow=OECD:DF_EO83_OUTLOOK83(1.0)',
+              },
+            ],
+            dimensions: {
+              observation: [
+                { id: 'LOCATION', keyPosition: 0, values: [{ id: 'USA', name: 'United States' }] },
+                {
+                  id: 'VARIABLE',
+                  keyPosition: 1,
+                  values: [{ id: 'UNR', name: 'Unemployment rate' }],
+                },
+                { id: 'FREQUENCY', keyPosition: 2, values: [{ id: 'A', name: 'Annual' }] },
+                { id: 'TIME_PERIOD', keyPosition: 3, values: [{ id: '2006', name: '2006' }] },
+              ],
+            },
+            attributes: { observation: [{ id: 'OBS_STATUS', values: [{ value: 'A' }] }] },
+          },
+        ],
+      },
+    };
+
+    http.reset();
+    http.route(
+      {
+        match: `${archiveRoot}/dataflow/OECD/DF_EO83_OUTLOOK83?references=datastructure`,
+        respond: () =>
+          Response.json(eo83Dsd, { headers: { 'cache-control': 'public,max-age=86400' } }),
+      },
+      {
+        match: `${archiveRoot}/data/OECD,DF_EO83_OUTLOOK83/all?dimensionAtObservation=AllDimensions`,
+        respond: () => Response.json(eo83Data),
+      },
+      {
+        match: `${archiveRoot}/data/OECD,DF_EO83_OUTLOOK83/ZZZ.UNR.A?dimensionAtObservation=AllDimensions`,
+        respond: () => new Response('NoRecordsFound', { status: 404 }),
+      },
+      {
+        match: `${archiveRoot}/availableconstraint/OECD,DF_EO83_OUTLOOK83/ZZZ.UNR.A/all/all?mode=available`,
+        respond: () =>
+          Response.json({
+            data: {
+              contentConstraints: [
+                {
+                  annotations: [{ id: 'obs_count', title: '0', type: 'sdmx_metrics' }],
+                  cubeRegions: [
+                    {
+                      isIncluded: true,
+                      keyValues: [
+                        { id: 'LOCATION', values: ['USA', 'FRA'] },
+                        { id: 'VARIABLE', values: ['UNR'] },
+                        { id: 'FREQUENCY', values: ['A'] },
+                      ],
+                    },
+                  ],
+                },
+              ],
+            },
+          }),
+      },
+    );
+
+    // 1. Wildcard `all` key skips structure pre-fetch and routes directly to /archive/rest with archived: true + notice
+    const wildcard = await runToolContract(oecdQueryDataset, {
+      flow_ref: 'oecd,DF_EO83_OUTLOOK83',
+      key: 'all',
+    });
+    expect(wildcard.isError).toBeFalsy();
+    expect(http.calls.map((c) => c.request.url)).toEqual([
+      `${archiveRoot}/data/OECD,DF_EO83_OUTLOOK83/all?dimensionAtObservation=AllDimensions`,
+    ]);
+    expect(wildcard.structuredContent).toMatchObject({
+      query_flow_ref: 'oecd,DF_EO83_OUTLOOK83',
+      archived: true,
+      version: '1.0',
+      row_count: 1,
+      notice: 'This is an archived OECD dataflow that OECD no longer updates.',
+    });
+    const wildcardText = wildcard.content
+      .map((b) => (b as { text?: string }).text ?? '')
+      .join('\n');
+    expect(wildcardText).toContain('Status: archived (no longer updated by OECD)');
+    expect(wildcardText).toContain(
+      'This is an archived OECD dataflow that OECD no longer updates.',
+    );
+
+    // 2. Empty match on archived flow diagnoses via /archive/rest/availableconstraint
+    const empty = await toolWireFailure(oecdQueryDataset, {
+      flow_ref: 'OECD,DF_EO83_OUTLOOK83',
+      key: 'ZZZ.UNR.A',
+    });
+    expect(empty.error.data.reason).toBe('no_results');
+    expect(empty.error.message).toContain('LOCATION "ZZZ" has no data');
+    expect(http.calls.map((c) => c.request.url)).toContain(
+      `${archiveRoot}/availableconstraint/OECD,DF_EO83_OUTLOOK83/ZZZ.UNR.A/all/all?mode=available`,
+    );
+
+    // 3. Staged DataCanvas return branch preserves archived: true and joins non-updated notice with staging notice
+    setCanvas({
+      acquire: vi.fn().mockResolvedValue({
+        canvasId: 'arch123456',
+        isNew: true,
+        registerTable: vi.fn().mockResolvedValue({
+          rowCount: 1,
+          tableName: 'spilled_deadbeef',
+        }),
+      }),
+    } as never);
+    try {
+      const staged = await runToolContract(oecdQueryDataset, {
+        flow_ref: 'OECD,DF_EO83_OUTLOOK83',
+        key: 'all',
+        stage: true,
+      });
+      expect(staged.isError).toBeFalsy();
+      expect(staged.structuredContent).toMatchObject({
+        query_flow_ref: 'OECD,DF_EO83_OUTLOOK83',
+        archived: true,
+        canvas_id: 'arch123456',
+        table_name: 'spilled_deadbeef',
+      });
+      const stagedNotice = (staged.structuredContent as { notice?: string }).notice ?? '';
+      expect(stagedNotice).toContain(
+        'This is an archived OECD dataflow that OECD no longer updates.',
+      );
+      expect(stagedNotice).toContain('table `spilled_deadbeef` on canvas `arch123456`');
+    } finally {
+      setCanvas(undefined);
+    }
   });
 });

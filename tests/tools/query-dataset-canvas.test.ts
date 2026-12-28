@@ -23,7 +23,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { oecdDataframeDescribe } from '@/mcp-server/tools/definitions/dataframe-describe.tool.js';
 import { oecdDataframeQuery } from '@/mcp-server/tools/definitions/dataframe-query.tool.js';
 import { oecdQueryDataset } from '@/mcp-server/tools/definitions/query-dataset.tool.js';
-import { setCanvas } from '@/services/canvas-accessor/canvas-accessor.js';
+import { setCanvas, snapshotCanvasProvenance } from '@/services/canvas-accessor/canvas-accessor.js';
 import { initDataService } from '@/services/oecd-data/oecd-data-service.js';
 import { initStructureService } from '@/services/oecd-structure/oecd-structure-service.js';
 import { declaredRecovery } from '../helpers/error-contract.js';
@@ -1064,5 +1064,177 @@ describe('query dataset real canvas lifecycle', () => {
     const text = textOf(output);
     expect(text).toContain(html);
     expect(text).toContain(bullet);
+  });
+
+  it('treats blank optional canvas_id and version as unset on the read-only query tool', async () => {
+    const output = await runToolContract(oecdQueryDataset, {
+      ...input,
+      canvas_id: '',
+      version: '',
+    });
+    expect(output.isError).toBeUndefined();
+    expect(output.structuredContent).toMatchObject({ row_count: 3 });
+    expect(output.structuredContent).not.toHaveProperty('canvas_id');
+    expect(canvas.countForTenant(ctx)).toBe(0);
+  });
+
+  it('#100: staging two queries on one canvas surfaces each table query provenance in oecd_dataframe_describe on both surfaces', async () => {
+    const first = await runToolContract(oecdQueryDataset, {
+      flow_ref: input.flow_ref,
+      key: 'A.USA..',
+      start_period: '2020',
+      last_n_observations: 3,
+      stage: true,
+    });
+    expect(first.isError).toBeUndefined();
+    const firstOut = first.structuredContent as { canvas_id: string; table_name: string };
+
+    const second = await runToolContract(oecdQueryDataset, {
+      flow_ref: input.flow_ref,
+      key: 'A.USA..',
+      end_period: '2022',
+      canvas_id: firstOut.canvas_id,
+      stage: true,
+    });
+    expect(second.isError).toBeUndefined();
+    const secondOut = second.structuredContent as { canvas_id: string; table_name: string };
+    expect(secondOut.canvas_id).toBe(firstOut.canvas_id);
+
+    // Also add an unstaged view so we verify views omit query provenance.
+    const inst = await canvas.acquire(firstOut.canvas_id, ctx);
+    await inst.registerView('custom_view', `SELECT * FROM "${firstOut.table_name}"`);
+
+    const described = await runToolContract(oecdDataframeDescribe, {
+      canvas_id: firstOut.canvas_id,
+    });
+    expect(described.isError).toBeUndefined();
+    const tables = (
+      described.structuredContent as {
+        tables: Array<{
+          name: string;
+          kind: string;
+          query?: {
+            flow_ref: string;
+            key: string;
+            start_period?: string;
+            end_period?: string;
+            last_n_observations?: number;
+          };
+        }>;
+      }
+    ).tables;
+
+    const t1 = tables.find((t) => t.name === firstOut.table_name);
+    const t2 = tables.find((t) => t.name === secondOut.table_name);
+    const v1 = tables.find((t) => t.name === 'custom_view');
+    expect(t1?.query).toEqual({
+      flow_ref: input.flow_ref,
+      key: 'A.USA..',
+      start_period: '2020',
+      last_n_observations: 3,
+    });
+    expect(t2?.query).toEqual({
+      flow_ref: input.flow_ref,
+      key: 'A.USA..',
+      end_period: '2022',
+    });
+    expect(v1).toBeDefined();
+    expect(v1).not.toHaveProperty('query');
+
+    const rawText = described.content.map((b) => (b.type === 'text' ? b.text : '')).join('\n');
+    expect(rawText).toContain(input.flow_ref);
+    expect(rawText).toContain('key=`A.USA..`');
+    expect(rawText).toContain('start_period=2020');
+    expect(rawText).toContain('last_n_observations=3');
+    expect(rawText).toContain('end_period=2022');
+  });
+
+  it('#100: failed registerTable writes no provenance; reclaimIdleMs eviction with LRU touch releases evicted provenance', async () => {
+    // 1. Failed registerTable writes no provenance.
+    const existing = await canvas.acquire(undefined, ctx);
+    vi.spyOn(existing, 'registerTable').mockRejectedValueOnce(new Error('disk full'));
+    vi.spyOn(canvas, 'acquire').mockResolvedValueOnce(existing);
+    const failed = await runToolContract(oecdQueryDataset, {
+      flow_ref: input.flow_ref,
+      key: 'A.USA..',
+      canvas_id: existing.canvasId,
+      stage: true,
+    });
+    expect(failed.isError).toBe(true);
+    expect(snapshotCanvasProvenance(existing, ctx).size).toBe(0);
+    vi.restoreAllMocks();
+
+    // 2. reclaimIdleMs eviction with LRU touch via oecd_dataframe_query.
+    await canvas.shutdown(ctx);
+    let reclaimNow = Date.now();
+    const reclaimRegistry = new CanvasRegistry(
+      provider,
+      {
+        ...DEFAULT_CANVAS_REGISTRY_OPTIONS,
+        maxCanvasesPerTenant: 2,
+        reclaimIdleMs: 1_000,
+        sweeperIntervalMs: 0,
+      },
+      () => reclaimNow,
+    );
+    canvas = new DataCanvas(provider, reclaimRegistry);
+    setCanvas(canvas);
+
+    const a = await runToolContract(oecdQueryDataset, {
+      flow_ref: input.flow_ref,
+      key: 'A.USA..',
+      start_period: '2020',
+      stage: true,
+    });
+    const aOut = a.structuredContent as { canvas_id: string; table_name: string };
+    reclaimNow += 200;
+
+    const b = await runToolContract(oecdQueryDataset, {
+      flow_ref: input.flow_ref,
+      key: 'A.USA..',
+      start_period: '2021',
+      stage: true,
+    });
+    const bOut = b.structuredContent as { canvas_id: string; table_name: string };
+    reclaimNow += 200;
+
+    // Touch A via oecd_dataframe_query so B becomes LRU.
+    const touched = await runToolContract(oecdDataframeQuery, {
+      canvas_id: aOut.canvas_id,
+      sql: `SELECT COUNT(*) AS n FROM "${aOut.table_name}"`,
+    });
+    expect(touched.isError).toBeUndefined();
+
+    // Advance past reclaimIdleMs so minting C evicts LRU canvas B.
+    reclaimNow += 2_000;
+    const c = await runToolContract(oecdQueryDataset, {
+      flow_ref: input.flow_ref,
+      key: 'A.USA..',
+      start_period: '2022',
+      stage: true,
+    });
+    expect(c.isError).toBeUndefined();
+    const cOut = c.structuredContent as { canvas_id: string; table_name: string };
+
+    // Canvas B was evicted from both CanvasRegistry and provenance; A and C retain provenance!
+    expect(
+      snapshotCanvasProvenance({ canvasId: bOut.canvas_id, tenantId: 'default' }, ctx).size,
+    ).toBe(0);
+    expect(
+      snapshotCanvasProvenance({ canvasId: aOut.canvas_id, tenantId: 'default' }, ctx).size,
+    ).toBe(1);
+    expect(
+      snapshotCanvasProvenance({ canvasId: cOut.canvas_id, tenantId: 'default' }, ctx).size,
+    ).toBe(1);
+
+    const descA = await runToolContract(oecdDataframeDescribe, { canvas_id: aOut.canvas_id });
+    expect(descA.isError).toBeUndefined();
+    expect(
+      (descA.structuredContent as { tables: Array<{ query?: { start_period?: string } }> })
+        .tables[0]?.query?.start_period,
+    ).toBe('2020');
+
+    const descB = await runToolContract(oecdDataframeDescribe, { canvas_id: bOut.canvas_id });
+    expect(descB.isError).toBe(true);
   });
 });

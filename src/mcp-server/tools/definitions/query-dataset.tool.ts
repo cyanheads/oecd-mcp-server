@@ -7,13 +7,16 @@ import { tool, z } from '@cyanheads/mcp-ts-core';
 import type { CanvasInstance, ColumnSchema } from '@cyanheads/mcp-ts-core/canvas';
 import { JsonRpcErrorCode, McpError } from '@cyanheads/mcp-ts-core/errors';
 import { escapeMarkdownInline, idGenerator } from '@cyanheads/mcp-ts-core/utils';
-import { getCanvas, trimmedCanvasIdSchema } from '@/services/canvas-accessor/canvas-accessor.js';
 import {
-  getDataService,
-  invalidQueryText,
-  SDMX_KEY_SAFE,
-} from '@/services/oecd-data/oecd-data-service.js';
+  clearCanvasProvenance,
+  getCanvas,
+  recordStagedTableQuery,
+  touchCanvasProvenance,
+  trimmedCanvasIdSchema,
+} from '@/services/canvas-accessor/canvas-accessor.js';
+import { getDataService, invalidQueryText } from '@/services/oecd-data/oecd-data-service.js';
 import type { OecdDataResult } from '@/services/oecd-data/types.js';
+import { isArchivedAgency } from '@/services/oecd-http/external-service-root.js';
 import { throttleText, upstreamRefusal } from '@/services/oecd-http/oecd-http.js';
 import { UpstreamBudget } from '@/services/oecd-http/upstream-budget.js';
 import {
@@ -21,6 +24,7 @@ import {
   describeFindings,
   diagnoseKey,
   dotOnlyKeyNotice,
+  findingCodes,
   normalizeDimensionKey,
   type OecdAvailability,
   periodOutside,
@@ -29,6 +33,7 @@ import {
 } from '@/services/oecd-structure/availability.js';
 import { dataflowVersionInput } from '@/services/oecd-structure/dataflow-version.js';
 import {
+  ARCHIVED_DATAFLOW_NOTICE,
   formatFlowRef,
   getStructureService,
   isDataflowNotFound,
@@ -36,6 +41,7 @@ import {
   parseFlowRef,
 } from '@/services/oecd-structure/oecd-structure-service.js';
 import type { OecdDimension } from '@/services/oecd-structure/types.js';
+import { codeSpan, literalOptions, SDMX_KEY_SAFE } from '@/utils/code-span.js';
 import { applyCountLimit, optionalCountLimitSchema } from '@/utils/count-limit.js';
 import { formatRecordTable, formatTable } from '@/utils/format-table.js';
 
@@ -162,29 +168,27 @@ function missingCodesNotice(
   for (const [slot, segment] of segments.entries()) {
     const dimension = dimensionIds[slot];
     if (!dimension || segment.length === 0 || !decodedDimensions.has(dimension)) continue;
-    const missing = new Set(
-      segment
-        .split('+')
-        .filter(Boolean)
-        .map((code) => {
-          try {
-            return decodeURIComponent(code);
-          } catch {
-            return code;
-          }
-        }),
-    );
+    const missing = new Map<string, string>();
+    for (const rawCode of segment.split('+')) {
+      if (!rawCode) continue;
+      let decoded: string;
+      try {
+        decoded = decodeURIComponent(rawCode);
+      } catch {
+        decoded = rawCode;
+      }
+      const folded = decoded.toLowerCase();
+      if (!missing.has(folded)) missing.set(folded, decoded);
+    }
     const column = codeColumns.get(dimension) ?? dimension;
     for (const row of result.rows) {
       const code = row[column];
-      if (typeof code === 'string') missing.delete(code);
+      if (typeof code === 'string') missing.delete(code.toLowerCase());
       if (missing.size === 0) break;
     }
     if (missing.size > 0) {
-      const codeSpan = (code: string) =>
-        SDMX_KEY_SAFE.test(code) ? `\`${code}\`` : escapeMarkdownInline(code);
       notices.push(
-        `No observations returned for ${codeSpan(dimension)} codes ${[...missing].map(codeSpan).join(', ')}.`,
+        `No observations returned for ${codeSpan(dimension)} codes ${[...missing.values()].map(codeSpan).join(', ')}.`,
       );
     }
   }
@@ -222,11 +226,9 @@ function throttleReason(throttle: string): 'download_limit' | 'rate_limited' {
   return DOWNLOAD_THROTTLE.test(throttle) ? 'download_limit' : 'rate_limited';
 }
 
-/** Describe either form of a received Retry-After without inventing a delay. */
-function retryAfterHint(value: string): string | undefined {
-  if (/^\d+$/.test(value)) return `OECD's Retry-After specifies ${value} seconds.`;
-  if (Number.isFinite(Date.parse(value))) return `OECD's Retry-After specifies ${value}.`;
-  return undefined;
+/** Describe a received Retry-After wait in whole seconds without inventing a delay. */
+function retryAfterHint(seconds: number): string {
+  return `OECD's Retry-After specifies ${seconds} ${seconds === 1 ? 'second' : 'seconds'}.`;
 }
 
 /**
@@ -249,10 +251,16 @@ interface EmptyQuery {
   version: string | undefined;
 }
 
+/** Raw diagnosis clause for `no_results` alongside the codes it names for error `literals`. */
+interface EmptyCause {
+  readonly cause: string;
+  readonly codes: readonly string[];
+}
+
 /**
  * Why a query matched no observations, as one raw clause for the `no_results`
- * message, or undefined when OECD's availability record for the key does not
- * say.
+ * message plus the finding codes it names, or undefined when OECD's
+ * availability record for the key does not say.
  *
  * Best-effort beside an answer the call already has: the datastructure read
  * (which the structure cache serves once the dataflow has been looked up) and
@@ -267,7 +275,7 @@ interface EmptyQuery {
 async function emptyResultCause(
   budget: UpstreamBudget,
   query: EmptyQuery,
-): Promise<string | undefined> {
+): Promise<EmptyCause | undefined> {
   try {
     const dsd = await getStructureService().fetchDataStructure(
       budget,
@@ -307,22 +315,30 @@ function causeOf(
   availability: OecdAvailability,
   dimensions: readonly OecdDimension[],
   query: EmptyQuery,
-): string | undefined {
+): EmptyCause | undefined {
   const blocking = diagnoseKey(availability, dimensions, query.key).filter(
     (finding) => finding.matchesNothing,
   );
-  if (blocking.length > 0) return describeFindings(blocking).join('; ');
+  if (blocking.length > 0) {
+    return { cause: describeFindings(blocking).join('; '), codes: findingCodes(blocking) };
+  }
   const pinsASegment =
     availabilityKey(query.key) !== 'all' && query.key.split('.').some((segment) => segment !== '');
   if (availability.observationCount === 0 && pinsASegment) {
-    return "the key's pinned segments match no series together";
+    return { cause: "the key's pinned segments match no series together", codes: [] };
   }
   const range = availability.timeRange;
   if (range && periodOutside(range, query.startPeriod, query.endPeriod)) {
-    return `the requested period lies outside ${range.start} to ${range.end}, the range OECD records for this key`;
+    return {
+      cause: `the requested period lies outside ${range.start} to ${range.end}, the range OECD records for this key`,
+      codes: [],
+    };
   }
   if (query.lastNObservations !== undefined && query.endPeriod !== undefined) {
-    return `last_n_observations (${query.lastNObservations}) is applied before end_period ("${query.endPeriod}"), so series whose latest observations are newer than end_period return nothing — omit end_period for the latest observations, or drop last_n_observations and bound the window with start_period / end_period`;
+    return {
+      cause: `last_n_observations (${query.lastNObservations}) is applied before end_period ("${query.endPeriod}"), so series whose latest observations are newer than end_period return nothing — omit end_period for the latest observations, or drop last_n_observations and bound the window with start_period / end_period`,
+      codes: [],
+    };
   }
   return;
 }
@@ -400,6 +416,12 @@ export const oecdQueryDataset = tool('oecd_query_dataset', {
         'Each dimension and attribute holding one value on every row of the whole result — the staged canvas table included, not only the rows returned here — keyed by component ID in structure order: dimensions in key order, then attributes. These components are left out of rows. Empty when every component varies.',
       ),
     query_flow_ref: z.string().describe('Flow reference used in this query.'),
+    archived: z
+      .boolean()
+      .optional()
+      .describe(
+        'True when this dataflow is served from OECD’s archive service (/archive/rest) and is no longer updated by OECD; omitted (never false) on active dataflows.',
+      ),
     version: z.string().optional().describe('Resolved dataflow edition.'),
     query_key: z.string().describe('Dimension key used in this query.'),
     query_start_period: z
@@ -439,7 +461,7 @@ export const oecdQueryDataset = tool('oecd_query_dataset', {
       .string()
       .optional()
       .describe(
-        'Reports any applied latest-N reduction, dot-only key arity mismatch, requested codes absent from the observations, how to query a staged result on DataCanvas, or that staging was skipped because DataCanvas is disabled.',
+        'Reports any applied latest-N reduction, archived dataflow status (no longer updated by OECD), dot-only key arity mismatch, requested codes absent from the observations, how to query a staged result on DataCanvas, or that staging was skipped because DataCanvas is disabled.',
       ),
   },
   errors: [
@@ -559,6 +581,8 @@ export const oecdQueryDataset = tool('oecd_query_dataset', {
       throw ctx.fail(
         'invalid_key',
         `Key "${trimmedKey}" holds a character outside the SDMX key set — letters, digits, ".", "+", "_", "-", and "%"`,
+        undefined,
+        literalOptions([trimmedKey]),
       );
     }
 
@@ -580,13 +604,15 @@ export const oecdQueryDataset = tool('oecd_query_dataset', {
     if (canvas && input.canvas_id !== undefined) {
       try {
         callerCanvas = await canvas.acquire(input.canvas_id, ctx);
+        touchCanvasProvenance(callerCanvas, ctx);
       } catch (err) {
         if (err instanceof McpError && err.data?.reason === 'canvas_not_found') {
+          clearCanvasProvenance(ctx.tenantId, input.canvas_id);
           throw ctx.fail(
             'canvas_not_found',
             `Canvas "${input.canvas_id}" not found or expired`,
             undefined,
-            { cause: err },
+            literalOptions([input.canvas_id], err),
           );
         }
         throw err;
@@ -626,11 +652,15 @@ export const oecdQueryDataset = tool('oecd_query_dataset', {
           throw ctx.fail(
             'invalid_key',
             `Key "${trimmedKey}" has ${keyCheck.segmentCount} ${keyCheck.segmentCount === 1 ? 'segment' : 'segments'}, but ${flowRef} has ${keyCheck.dimensionCount} dimensions — one segment each, empty for a wildcard`,
+            undefined,
+            literalOptions([trimmedKey]),
           );
         }
         throw ctx.fail(
           'invalid_key',
           `Key "${trimmedKey}" has ${keyCheck.segmentCount} segments, but ${flowRef} has ${keyCheck.dimensionCount} dimensions — pass time filters via start_period / end_period instead of an extra key segment`,
+          undefined,
+          literalOptions([trimmedKey]),
         );
       }
       normalizedKey = keyCheck.key;
@@ -686,17 +716,21 @@ export const oecdQueryDataset = tool('oecd_query_dataset', {
           'invalid_key',
           `OECD rejected the dimension key "${normalizedKey}": ${rejection}`,
           undefined,
-          { cause: e },
+          literalOptions([normalizedKey], e),
         );
       }
       const throttle = throttleText(e);
       if (throttle !== undefined) {
         const reason = throttleReason(throttle);
-        const header =
+        const waitSeconds =
           e instanceof McpError ? (e.data?.retryAfter ?? e.data?.receivedRetryAfter) : undefined;
         const retryAfter =
-          reason === 'download_limit' && typeof header === 'string' ? header : undefined;
-        const wait = retryAfter === undefined ? undefined : retryAfterHint(retryAfter);
+          reason === 'download_limit' &&
+          typeof waitSeconds === 'number' &&
+          Number.isFinite(waitSeconds) &&
+          waitSeconds >= 0
+            ? waitSeconds
+            : undefined;
         throw ctx.fail(
           reason,
           `OECD throttled the query for ${flowRef}: ${throttle}`,
@@ -704,9 +738,9 @@ export const oecdQueryDataset = tool('oecd_query_dataset', {
             ? undefined
             : {
                 retryAfter,
-                ...(wait && {
-                  recovery: { hint: `${ctx.recoveryFor(reason).recovery.hint} ${wait}` },
-                }),
+                recovery: {
+                  hint: `${ctx.recoveryFor(reason).recovery.hint} ${retryAfterHint(retryAfter)}`,
+                },
               },
           { cause: e },
         );
@@ -719,7 +753,7 @@ export const oecdQueryDataset = tool('oecd_query_dataset', {
     }
 
     if (dataResult.rows.length === 0) {
-      const cause = await emptyResultCause(budget.within(DIAGNOSIS_CAP_MS), {
+      const diagnosis = await emptyResultCause(budget.within(DIAGNOSIS_CAP_MS), {
         dataVersion: dataResult.version,
         endPeriod,
         flowRef,
@@ -731,13 +765,17 @@ export const oecdQueryDataset = tool('oecd_query_dataset', {
       });
       throw ctx.fail(
         'no_results',
-        `No observations found for key "${normalizedKey}" in ${flowRef}${input.version ? ` edition ${input.version}` : ''}${cause ? `: ${cause}.` : ''}`,
+        `No observations found for key "${normalizedKey}" in ${flowRef}${input.version ? ` edition ${input.version}` : ''}${diagnosis ? `: ${diagnosis.cause}.` : ''}`,
+        undefined,
+        literalOptions([normalizedKey, ...(diagnosis?.codes ?? [])]),
       );
     }
 
     ctx.log.info('OECD data fetched', { rowCount: dataResult.rows.length });
 
+    const archived = structure?.archived ?? isArchivedAgency(parts.agencyId);
     const notes = lastN?.notice ? [lastN.notice] : [];
+    if (archived) notes.push(ARCHIVED_DATAFLOW_NOTICE);
     const decodedDimensionIds = dataResult.keyDimensionIds;
     const dimensionCount =
       structure?.dimensionCount ??
@@ -753,6 +791,7 @@ export const oecdQueryDataset = tool('oecd_query_dataset', {
       notes.push(...missingCodesNotice(normalizedKey, structure, dataResult));
     const queryEcho = {
       query_flow_ref: flowRef,
+      ...(archived ? { archived: true as const } : {}),
       ...(dataResult.version === undefined ? {} : { version: dataResult.version }),
       query_key: normalizedKey,
       ...(startPeriod !== undefined && { query_start_period: startPeriod }),
@@ -802,6 +841,21 @@ export const oecdQueryDataset = tool('oecd_query_dataset', {
             }
             throw err;
           });
+
+        recordStagedTableQuery(
+          instance,
+          handle.tableName,
+          {
+            flow_ref: flowRef,
+            ...(dataResult.version === undefined ? {} : { version: dataResult.version }),
+            key: normalizedKey,
+            ...(startPeriod !== undefined ? { start_period: startPeriod } : {}),
+            ...(endPeriod !== undefined ? { end_period: endPeriod } : {}),
+            ...(lastNObservations !== undefined ? { last_n_observations: lastNObservations } : {}),
+          },
+          ctx,
+          canvas,
+        );
 
         const previewRows = rows.slice(0, Math.min(SPILL_PREVIEW_ROWS, shown));
         const truncated = previewRows.length < rows.length;
@@ -867,14 +921,15 @@ export const oecdQueryDataset = tool('oecd_query_dataset', {
 
     const note =
       result.truncated && result.canvas_id
-        ? `\n> Truncated — showing the first ${result.rows.length} of ${result.row_count} rows. The rest is on DataCanvas (canvas_id: ${escapeMarkdownInline(result.canvas_id)}, table: ${escapeMarkdownInline(String(result.table_name))}).\n`
+        ? `\n> Truncated — showing the first ${result.rows.length} of ${result.row_count} rows. The rest is on DataCanvas (canvas_id: ${codeSpan(result.canvas_id)}, table: ${codeSpan(String(result.table_name))}).\n`
         : result.canvas_id
-          ? `\n> Not truncated — all ${result.rows.length} rows of the result are shown below, and the full result is staged on DataCanvas (canvas_id: ${escapeMarkdownInline(result.canvas_id)}, table: ${escapeMarkdownInline(String(result.table_name))}).\n`
+          ? `\n> Not truncated — all ${result.rows.length} rows of the result are shown below, and the full result is staged on DataCanvas (canvas_id: ${codeSpan(result.canvas_id)}, table: ${codeSpan(String(result.table_name))}).\n`
           : `\n> Not truncated — all ${result.rows.length} rows of the result are shown below.\n`;
 
     const lines = [
       `**OECD Dataset Query** — ${result.row_count} observations`,
-      `Query: ${escapeMarkdownInline(result.query_flow_ref)} key=${escapeMarkdownInline(result.query_key)}${periodRange}${lastN}`,
+      `Query: ${escapeMarkdownInline(result.query_flow_ref)} key=${codeSpan(result.query_key)}${periodRange}${lastN}`,
+      ...(result.archived ? ['Status: archived (no longer updated by OECD)'] : []),
       ...(result.version ? [`Edition: ${result.version}`] : []),
       note,
       scaled
