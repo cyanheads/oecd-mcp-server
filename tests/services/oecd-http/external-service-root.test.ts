@@ -7,8 +7,10 @@
 
 import { describe, expect, it } from 'vitest';
 import {
+  archiveServiceRoot,
   externalServiceRoot,
   externalServiceRootOf,
+  isArchivedAgency,
 } from '@/services/oecd-http/external-service-root.js';
 
 const BASE = 'https://sdmx.oecd.test/public/rest';
@@ -155,5 +157,79 @@ describe('externalServiceRootOf', () => {
     expect(externalServiceRootOf({ data: { dataflows: [] } }, BASE)).toBeUndefined();
     expect(externalServiceRootOf({}, BASE)).toBeUndefined();
     expect(externalServiceRootOf(undefined, BASE)).toBeUndefined();
+  });
+});
+
+describe('isArchivedAgency', () => {
+  it('matches OECD exactly regardless of case or surrounding whitespace', () => {
+    expect(isArchivedAgency('OECD')).toBe(true);
+    expect(isArchivedAgency('oecd')).toBe(true);
+    expect(isArchivedAgency('Oecd')).toBe(true);
+    expect(isArchivedAgency('  oecd  ')).toBe(true);
+  });
+
+  it('rejects active sub-agencies, dual-listed publishers, and unrelated values', () => {
+    for (const agency of [
+      'OECD.SDD.TPS',
+      'OECD.DCD.FSD',
+      'OECD.SDD.SDPS',
+      'OECD.SDD.NAD',
+      'OECD.',
+      'ESTAT',
+      'OECD_ARCHIVE',
+      '',
+    ]) {
+      expect(isArchivedAgency(agency)).toBe(false);
+    }
+  });
+});
+
+describe('archiveServiceRoot', () => {
+  it('replaces trailing /{service}/rest across default, delegated, and path-prefixed proxy URLs', () => {
+    expect(archiveServiceRoot('https://sdmx.oecd.org/public/rest')).toBe(
+      'https://sdmx.oecd.org/archive/rest',
+    );
+    expect(archiveServiceRoot('https://sdmx.oecd.org/public/rest/')).toBe(
+      'https://sdmx.oecd.org/archive/rest',
+    );
+    expect(archiveServiceRoot('https://sdmx.oecd.org/sti-public/rest')).toBe(
+      'https://sdmx.oecd.org/archive/rest',
+    );
+    expect(archiveServiceRoot('https://sdmx.oecd.org/archive/rest')).toBe(
+      'https://sdmx.oecd.org/archive/rest',
+    );
+    expect(archiveServiceRoot('https://proxy.example.com/oecd/public/rest')).toBe(
+      'https://proxy.example.com/oecd/archive/rest',
+    );
+    expect(archiveServiceRoot('https://proxy.example.com/a/b/dcd-public/rest/')).toBe(
+      'https://proxy.example.com/a/b/archive/rest',
+    );
+    expect(archiveServiceRoot('http://127.0.0.1:4321/public/rest')).toBe(
+      'http://127.0.0.1:4321/archive/rest',
+    );
+  });
+
+  it('appends /archive/rest to origin when no /{service}/rest path exists', () => {
+    expect(archiveServiceRoot('https://fake.oecd.test')).toBe(
+      'https://fake.oecd.test/archive/rest',
+    );
+    expect(archiveServiceRoot('https://fake.oecd.test/')).toBe(
+      'https://fake.oecd.test/archive/rest',
+    );
+    expect(archiveServiceRoot('http://127.0.0.1:8787')).toBe('http://127.0.0.1:8787/archive/rest');
+    expect(archiveServiceRoot('https://sdmx.oecd.org/rest')).toBe(
+      'https://sdmx.oecd.org/archive/rest',
+    );
+    expect(archiveServiceRoot('https://sdmx.oecd.org/custom/path')).toBe(
+      'https://sdmx.oecd.org/archive/rest',
+    );
+  });
+
+  it('leaves invalid or non-HTTP(S) base URLs unchanged for fetchOecd validation', () => {
+    expect(archiveServiceRoot('not a url')).toBe('not a url');
+    expect(archiveServiceRoot('file:///etc/passwd')).toBe('file:///etc/passwd');
+    expect(archiveServiceRoot('ftp://sdmx.oecd.org/public/rest')).toBe(
+      'ftp://sdmx.oecd.org/public/rest',
+    );
   });
 });

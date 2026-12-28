@@ -29,6 +29,12 @@ it('keeps a list marker around a paragraph and retains nested item order', () =>
   ).toBe('- Parent\n  - Child\n- Next');
 });
 
+it('decodes &iacute; in OECD descriptions and reference metadata notes', () => {
+  expect(htmlToMarkdown('<p>Instituto Nacional de Estad&iacute;stica y Censos (INEC)</p>')).toBe(
+    'Instituto Nacional de Estadística y Censos (INEC)',
+  );
+});
+
 it('retains paragraphs, list items, headers and empty cells of a supply table on both surfaces', () => {
   const description = htmlToMarkdown(
     '<p>The supply table.</p><ol><li>Read the guide</li><li>Choose a year</li></ol><table><tr><th></th><th>Industries</th><th>Households</th><th>Stocks</th><th>Imports</th><th>Environment</th><th>Total</th></tr><tr><td>Energy products</td><td>Output</td><td></td><td></td><td>Imports</td><td></td><td>Total supply</td></tr></table>',

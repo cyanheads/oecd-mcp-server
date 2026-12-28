@@ -17,6 +17,60 @@
  */
 const EXTERNAL_DATAFLOW_PATH = /^\/([A-Za-z0-9][A-Za-z0-9._-]*)\/rest\/dataflow\//;
 
+/** Valid single service segment before `/rest` in a configured OECD base URL. */
+const SERVICE_SEGMENT = /^[A-Za-z0-9][A-Za-z0-9._-]*$/;
+
+/**
+ * True when `agencyId` names OECD's archived dataflow agency (`OECD`,
+ * case-insensitive). Exact match only — active sub-agencies such as
+ * `OECD.SDD.TPS` or `OECD.DCD.FSD` return false and keep resolving through
+ * `/public/rest` and existing delegation without `archived: true`.
+ */
+export function isArchivedAgency(agencyId: string): boolean {
+  return agencyId.trim().toUpperCase() === 'OECD';
+}
+
+/**
+ * Derive OECD's archive service root (`/archive/rest`) from `baseUrl`.
+ *
+ * Replaces a trailing `/{service}/rest` (with optional trailing `/`,
+ * preserving any path prefix before it — e.g.
+ * `https://proxy.example.com/oecd/public/rest` →
+ * `https://proxy.example.com/oecd/archive/rest`), or appends `/archive/rest`
+ * to `origin` when no `/{service}/rest` path exists (supporting bare test
+ * origins like `https://fake.oecd.test` and `http://127.0.0.1:8787`).
+ * Unparseable or non-HTTP(S) URLs pass through unchanged so `fetchOecd`
+ * preserves its invalid-URL handling.
+ */
+export function archiveServiceRoot(baseUrl: string): string {
+  let parsed: URL;
+  try {
+    parsed = new URL(baseUrl);
+  } catch {
+    return baseUrl;
+  }
+  if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
+    return baseUrl;
+  }
+
+  const { pathname } = parsed;
+  let end = pathname.length;
+  while (end > 0 && pathname.charCodeAt(end - 1) === 47) end -= 1;
+  const trimmedPath = pathname.slice(0, end);
+  if (trimmedPath.endsWith('/rest')) {
+    const beforeRest = trimmedPath.slice(0, -'/rest'.length);
+    const lastSlash = beforeRest.lastIndexOf('/');
+    if (lastSlash >= 0) {
+      const service = beforeRest.slice(lastSlash + 1);
+      if (SERVICE_SEGMENT.test(service)) {
+        const prefix = beforeRest.slice(0, lastSlash);
+        return `${parsed.origin}${prefix}/archive/rest`;
+      }
+    }
+  }
+  return `${parsed.origin}/archive/rest`;
+}
+
 /**
  * Read the service root out of an `rel: external` href published on a dataflow
  * entry, or return undefined when the href is not one this server will follow.

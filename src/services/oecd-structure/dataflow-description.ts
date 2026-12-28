@@ -15,6 +15,7 @@ const HTML_ENTITIES: Record<string, string> = {
   deg: '°',
   eacute: 'é',
   gt: '>',
+  iacute: 'í',
   laquo: '«',
   ldquo: '“',
   lsquo: '‘',
