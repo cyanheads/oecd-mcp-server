@@ -19,7 +19,7 @@ import { createMockContext, runToolContract } from '@cyanheads/mcp-ts-core/testi
 import { createWorkerHandler } from '@cyanheads/mcp-ts-core/worker';
 import MarkdownIt from 'markdown-it';
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
-import { declaredRecovery, toolWireError } from '../helpers/error-contract.js';
+import { declaredRecovery, toolWireError, toolWireFailure } from '../helpers/error-contract.js';
 
 const TOOL_NAME = 'oecd_dataframe_drop';
 const ENABLE_HINT = 'OECD_DATAFRAME_DROP_ENABLED=true';
@@ -337,5 +337,78 @@ describe('oecdDataframeDrop', () => {
       code: JsonRpcErrorCode.NotFound,
       data: { reason: 'table_not_found' },
     });
+  });
+
+  it('#91: renders edge-underscore canvas_id and table_name as code spans in errors without backticking plain words', async () => {
+    const missingCanvas = await toolWireFailure(drop, {
+      canvas_id: 'kyGizjwz4_',
+      table_name: 'spilled_gdp',
+    });
+    expect(missingCanvas.error.data).toMatchObject({ reason: 'canvas_not_found' });
+    expect(missingCanvas.text).toContain('"`kyGizjwz4_`"');
+    expect(missingCanvas.text).not.toContain('\\_');
+
+    const canvasId = await stagedCanvas();
+    const missingTable = await toolWireFailure(drop, {
+      canvas_id: canvasId,
+      table_name: '_tbl',
+    });
+    expect(missingTable.error.data).toMatchObject({ reason: 'table_not_found' });
+    expect(missingTable.text).toContain('"`_tbl`"');
+    expect(missingTable.text).not.toContain('\\_tbl');
+
+    const plainMissingTable = await toolWireFailure(drop, {
+      canvas_id: canvasId,
+      table_name: 'no',
+    });
+    expect(plainMissingTable.error.data).toMatchObject({ reason: 'table_not_found' });
+    expect(plainMissingTable.text).toContain('holds no table or view named "no"');
+    expect(plainMissingTable.text).not.toContain('`no`');
+  });
+
+  it('#100: removes only the dropped table provenance while sibling tables keep theirs', async () => {
+    const mockCtx = createMockContext({ tenantId: 'default' });
+    const canvasId = await stagedCanvas();
+    const inst = await canvas.acquire(canvasId, mockCtx);
+    accessor.recordStagedTableQuery(
+      inst,
+      'spilled_gdp',
+      { flow_ref: 'OECD.SDD.NAD,DSD_NAAG@DF_NAAG_I', key: 'A.USA..' },
+      mockCtx,
+      canvas,
+    );
+    accessor.recordStagedTableQuery(
+      inst,
+      'spilled_cpi',
+      { flow_ref: 'OECD.SDD.TPS,DSD_PRICES@DF_PRICES_ALL', key: 'USA.M...' },
+      mockCtx,
+      canvas,
+    );
+
+    const res = await runToolContract(drop, { canvas_id: canvasId, table_name: 'spilled_cpi' });
+    expect(res.isError).toBeUndefined();
+
+    const remaining = accessor.snapshotCanvasProvenance(inst, mockCtx);
+    expect([...remaining.keys()]).toEqual(['spilled_gdp']);
+    expect(remaining.get('spilled_gdp')).toEqual({
+      flow_ref: 'OECD.SDD.NAD,DSD_NAAG@DF_NAAG_I',
+      key: 'A.USA..',
+    });
+
+    // Stale provenance for an absent table is cleared on table_not_found without touching siblings
+    accessor.recordStagedTableQuery(
+      inst,
+      'ghost_table',
+      { flow_ref: 'OECD.SDD.NAD,DSD_NAAG@DF_NAAG_I', key: 'A.USA..' },
+      mockCtx,
+      canvas,
+    );
+    const missing = await toolWireFailure(drop, {
+      canvas_id: canvasId,
+      table_name: 'ghost_table',
+    });
+    expect(missing.error.data).toMatchObject({ reason: 'table_not_found' });
+    const afterMissing = accessor.snapshotCanvasProvenance(inst, mockCtx);
+    expect([...afterMissing.keys()]).toEqual(['spilled_gdp']);
   });
 });

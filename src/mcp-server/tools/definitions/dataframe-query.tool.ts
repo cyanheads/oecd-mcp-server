@@ -12,8 +12,13 @@ import {
 } from '@cyanheads/mcp-ts-core/canvas';
 import { config } from '@cyanheads/mcp-ts-core/config';
 import { JsonRpcErrorCode, McpError } from '@cyanheads/mcp-ts-core/errors';
-import { escapeMarkdownInline } from '@cyanheads/mcp-ts-core/utils';
-import { getCanvas, trimmedCanvasIdSchema } from '@/services/canvas-accessor/canvas-accessor.js';
+import {
+  clearCanvasProvenance,
+  getCanvas,
+  touchCanvasProvenance,
+  trimmedCanvasIdSchema,
+} from '@/services/canvas-accessor/canvas-accessor.js';
+import { formatTableCell, literalOptions } from '@/utils/code-span.js';
 import { applyCountLimit, type CountLimit, capOf, countLimitSchema } from '@/utils/count-limit.js';
 import { formatRecordTable } from '@/utils/format-table.js';
 
@@ -177,12 +182,14 @@ export const oecdDataframeQuery = tool('oecd_dataframe_query', {
     let instance: CanvasInstance;
     try {
       instance = await canvas.acquire(input.canvas_id, ctx);
+      touchCanvasProvenance(instance, ctx);
     } catch (err) {
+      clearCanvasProvenance(ctx.tenantId, input.canvas_id);
       throw ctx.fail(
         'canvas_not_found',
         `Canvas "${input.canvas_id}" not found or expired`,
         undefined,
-        { cause: err as Error },
+        literalOptions([input.canvas_id], err),
       );
     }
 
@@ -194,6 +201,7 @@ export const oecdDataframeQuery = tool('oecd_dataframe_query', {
         rowLimit,
         denySystemCatalogs: true,
       });
+      touchCanvasProvenance(instance, ctx);
     } catch (err) {
       // A caller abort is never absorbed: it falls through to the framework as RequestCancelled.
       if (deadline.aborted && !ctx.signal.aborted) {
@@ -201,7 +209,7 @@ export const oecdDataframeQuery = tool('oecd_dataframe_query', {
           'query_timeout',
           `Query on canvas "${input.canvas_id}" was stopped after 30 seconds.`,
           undefined,
-          { cause: err },
+          literalOptions([input.canvas_id], err),
         );
       }
       /**
@@ -214,12 +222,13 @@ export const oecdDataframeQuery = tool('oecd_dataframe_query', {
       if (err instanceof McpError) {
         if (err.data?.reason === 'missing_table') {
           const table = err.data.tableName;
+          const tableName = typeof table === 'string' ? table : undefined;
           throw ctx.fail(
             'table_not_found',
             `Canvas "${input.canvas_id}" holds no table` +
-              (typeof table === 'string' ? ` named "${table}"` : ' matching the query'),
+              (tableName !== undefined ? ` named "${tableName}"` : ' matching the query'),
             undefined,
-            { cause: err },
+            literalOptions([input.canvas_id, tableName], err),
           );
         }
         /**
@@ -301,7 +310,7 @@ export const oecdDataframeQuery = tool('oecd_dataframe_query', {
     if (result.rows.length === 0 && !result.truncated) {
       const text =
         cols.length > 0
-          ? `SQL query returned 0 rows.\n\nColumns: ${cols.map(escapeMarkdownInline).join(', ')}`
+          ? `SQL query returned 0 rows.\n\nColumns: ${cols.map(formatTableCell).join(', ')}`
           : 'SQL query returned 0 rows.';
       return [{ type: 'text', text }];
     }
@@ -314,7 +323,7 @@ export const oecdDataframeQuery = tool('oecd_dataframe_query', {
       '',
       result.rows.length > 0
         ? formatRecordTable(cols, result.rows)
-        : `Columns: ${cols.map(escapeMarkdownInline).join(', ')}`,
+        : `Columns: ${cols.map(formatTableCell).join(', ')}`,
     );
     return [{ type: 'text', text: lines.join('\n') }];
   },

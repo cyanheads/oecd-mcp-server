@@ -7,9 +7,16 @@
 import { disabledTool, tool, z } from '@cyanheads/mcp-ts-core';
 import type { CanvasInstance } from '@cyanheads/mcp-ts-core/canvas';
 import { JsonRpcErrorCode } from '@cyanheads/mcp-ts-core/errors';
-import { escapeMarkdownInline } from '@cyanheads/mcp-ts-core/utils';
 import { getServerConfig } from '@/config/server-config.js';
-import { getCanvas, trimmedCanvasIdSchema } from '@/services/canvas-accessor/canvas-accessor.js';
+import {
+  clearCanvasProvenance,
+  deleteStagedTableQuery,
+  getCanvas,
+  reconcileCanvasProvenance,
+  snapshotCanvasProvenance,
+  trimmedCanvasIdSchema,
+} from '@/services/canvas-accessor/canvas-accessor.js';
+import { codeSpan, literalOptions } from '@/utils/code-span.js';
 
 const oecdDataframeDropDefinition = tool('oecd_dataframe_drop', {
   description:
@@ -81,11 +88,12 @@ const oecdDataframeDropDefinition = tool('oecd_dataframe_drop', {
     try {
       instance = await canvas.acquire(input.canvas_id, ctx);
     } catch (err) {
+      clearCanvasProvenance(ctx.tenantId, input.canvas_id);
       throw ctx.fail(
         'canvas_not_found',
         `Canvas "${input.canvas_id}" not found or expired`,
         undefined,
-        { cause: err as Error },
+        literalOptions([input.canvas_id], err),
       );
     }
 
@@ -95,18 +103,37 @@ const oecdDataframeDropDefinition = tool('oecd_dataframe_drop', {
      * canvas would otherwise reject as an identifier error — is the same miss
      * to the caller, and the listing also yields the kind and what remains.
      */
+    const provenanceBefore = snapshotCanvasProvenance(instance, ctx);
     const staged = await instance.describe();
+    reconcileCanvasProvenance(instance, ctx, provenanceBefore, new Set(staged.map((t) => t.name)));
     const tableName = input.table_name.trim();
     const target = staged.find((t) => t.name === tableName);
     const notFoundMessage = `Canvas "${input.canvas_id}" holds no table or view named "${tableName}"`;
-    if (!target) throw ctx.fail('table_not_found', notFoundMessage);
+    if (!target) {
+      deleteStagedTableQuery(instance, tableName, ctx);
+      throw ctx.fail(
+        'table_not_found',
+        notFoundMessage,
+        undefined,
+        literalOptions([input.canvas_id, tableName]),
+      );
+    }
 
     ctx.log.info('Dropping DataCanvas table', {
       canvasId: input.canvas_id,
       tableName: target.name,
       kind: target.kind,
     });
-    if (!(await instance.drop(target.name))) throw ctx.fail('table_not_found', notFoundMessage);
+    const dropped = await instance.drop(target.name);
+    deleteStagedTableQuery(instance, target.name, ctx);
+    if (!dropped) {
+      throw ctx.fail(
+        'table_not_found',
+        notFoundMessage,
+        undefined,
+        literalOptions([input.canvas_id, tableName]),
+      );
+    }
 
     return {
       canvas_id: instance.canvasId,
@@ -119,12 +146,12 @@ const oecdDataframeDropDefinition = tool('oecd_dataframe_drop', {
   format: (result) => {
     const remaining =
       result.remaining_tables.length > 0
-        ? `${result.remaining_tables.length} remain: ${result.remaining_tables.map(escapeMarkdownInline).join(', ')}`
+        ? `${result.remaining_tables.length} remain: ${result.remaining_tables.map(codeSpan).join(', ')}`
         : 'No tables remain on this canvas.';
     return [
       {
         type: 'text',
-        text: `Dropped ${result.kind} **${escapeMarkdownInline(result.table_name)}** from DataCanvas ${escapeMarkdownInline(result.canvas_id)}. ${remaining}`,
+        text: `Dropped ${result.kind} **${codeSpan(result.table_name)}** from DataCanvas ${codeSpan(result.canvas_id)}. ${remaining}`,
       },
     ];
   },

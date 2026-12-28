@@ -1022,4 +1022,83 @@ describe('oecdDataframeQuery against a real canvas', () => {
       await canvas.shutdown(ctx);
     }
   });
+
+  it('#91: renders aliased edge-underscore cells, headers, empty Columns, and error literals without backslash escapes', async () => {
+    const { canvas, canvasId } = await stage(10_000, 1);
+    try {
+      const aliased = await runToolContract(oecdDataframeQuery, {
+        canvas_id: canvasId,
+        sql: "SELECT '_T' AS \"_col\", 'KOR' AS country FROM t",
+      });
+      expect(aliased.isError).toBeUndefined();
+      const aliasedText = textOf(aliased);
+      expect(aliasedText).toContain('| `_col` | country |');
+      expect(aliasedText).toContain('| `_T` | KOR |');
+      expect(aliasedText).not.toContain('\\_');
+
+      const empty = await runToolContract(oecdDataframeQuery, {
+        canvas_id: canvasId,
+        sql: 'SELECT n AS "_col", n AS country FROM t WHERE 1 = 0',
+      });
+      expect(empty.isError).toBeUndefined();
+      expect(textOf(empty)).toContain('Columns: `_col`, country');
+      expect(textOf(empty)).not.toContain('\\_');
+
+      const missingTbl = await toolWireFailure(oecdDataframeQuery, {
+        canvas_id: canvasId,
+        sql: 'SELECT * FROM "_tbl"',
+      });
+      expect(missingTbl.error.data).toMatchObject({ reason: 'table_not_found' });
+      expect(missingTbl.text).toContain('"`_tbl`"');
+      expect(missingTbl.text).not.toContain('\\_tbl');
+
+      const plainMissingTbl = await toolWireFailure(oecdDataframeQuery, {
+        canvas_id: canvasId,
+        sql: 'SELECT * FROM "no"',
+      });
+      expect(plainMissingTbl.error.data).toMatchObject({ reason: 'table_not_found' });
+      expect(plainMissingTbl.text).toContain('holds no table named "no"');
+      expect(plainMissingTbl.text).not.toContain('`no`');
+
+      const missingCanvas = await toolWireFailure(oecdDataframeQuery, {
+        canvas_id: 'kyGizjwz4_',
+        sql: 'SELECT 1',
+      });
+      expect(missingCanvas.error.data).toMatchObject({ reason: 'canvas_not_found' });
+      expect(missingCanvas.text).toContain('"`kyGizjwz4_`"');
+      expect(missingCanvas.text).not.toContain('\\_');
+    } finally {
+      await canvas.shutdown(ctx);
+    }
+
+    // query_timeout with edge-underscore canvas_id
+    const deadline = new AbortController();
+    const spy = vi.spyOn(AbortSignal, 'timeout').mockReturnValue(deadline.signal);
+    try {
+      let inFlight!: () => void;
+      const started = new Promise<void>((resolve) => {
+        inFlight = resolve;
+      });
+      const stalledInstance = {
+        canvasId: 'kyGizjwz4_',
+        query: vi.fn((_sql: string, opts?: { signal?: AbortSignal }) => {
+          inFlight();
+          return untilAborted(opts!.signal!);
+        }),
+      };
+      setCanvas({ acquire: vi.fn().mockResolvedValue(stalledInstance) } as never);
+      const pending = toolWireFailure(oecdDataframeQuery, {
+        canvas_id: 'kyGizjwz4_',
+        sql: 'SELECT 1',
+      });
+      await started;
+      deadline.abort(new DOMException('The operation timed out.', 'TimeoutError'));
+      const timedOut = await pending;
+      expect(timedOut.error.data).toMatchObject({ reason: 'query_timeout' });
+      expect(timedOut.text).toContain('"`kyGizjwz4_`"');
+      expect(timedOut.text).not.toContain('\\_');
+    } finally {
+      spy.mockRestore();
+    }
+  });
 });

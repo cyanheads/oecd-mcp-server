@@ -7,11 +7,56 @@ import { tool, z } from '@cyanheads/mcp-ts-core';
 import type { CanvasInstance } from '@cyanheads/mcp-ts-core/canvas';
 import { JsonRpcErrorCode } from '@cyanheads/mcp-ts-core/errors';
 import { escapeMarkdownInline } from '@cyanheads/mcp-ts-core/utils';
-import { getCanvas, trimmedCanvasIdSchema } from '@/services/canvas-accessor/canvas-accessor.js';
+import {
+  clearCanvasProvenance,
+  getCanvas,
+  reconcileCanvasProvenance,
+  type StagedTableQuery,
+  snapshotCanvasProvenance,
+  trimmedCanvasIdSchema,
+} from '@/services/canvas-accessor/canvas-accessor.js';
+import { codeSpan, literalOptions } from '@/utils/code-span.js';
+
+const StagedTableQuerySchema = z
+  .object({
+    flow_ref: z.string().describe('Canonical OECD flow reference that produced this table.'),
+    version: z.string().optional().describe('Resolved dataflow edition, when known.'),
+    key: z.string().describe('Normalized SDMX dimension key used to fetch this table.'),
+    start_period: z
+      .string()
+      .optional()
+      .describe('Start period filter applied to this query, if any.'),
+    end_period: z.string().optional().describe('End period filter applied to this query, if any.'),
+    last_n_observations: z
+      .number()
+      .optional()
+      .describe('Most recent N observations per series filter applied to this query, if any.'),
+  })
+  .describe(
+    'OECD query parameters that produced this staged table. Omitted for views or tables not staged by oecd_query_dataset.',
+  );
+
+function formatStagedQuery(query: StagedTableQuery): string {
+  const parts = [
+    escapeMarkdownInline(query.flow_ref),
+    ...(query.version !== undefined ? [`version=${escapeMarkdownInline(query.version)}`] : []),
+    `key=${codeSpan(query.key)}`,
+    ...(query.start_period !== undefined
+      ? [`start_period=${escapeMarkdownInline(query.start_period)}`]
+      : []),
+    ...(query.end_period !== undefined
+      ? [`end_period=${escapeMarkdownInline(query.end_period)}`]
+      : []),
+    ...(query.last_n_observations !== undefined
+      ? [`last_n_observations=${query.last_n_observations}`]
+      : []),
+  ];
+  return parts.join(' | ');
+}
 
 export const oecdDataframeDescribe = tool('oecd_dataframe_describe', {
   description:
-    'List tables and columns staged on a DataCanvas by oecd_query_dataset (when a result spills or stage: true is set). ' +
+    'List tables, query provenance, and columns staged on a DataCanvas by oecd_query_dataset (when a result spills or stage: true is set). ' +
     'Call this before oecd_dataframe_query to discover exact table and column names for SQL. ' +
     'Unavailable when the server runs with DataCanvas disabled.',
   annotations: {
@@ -35,6 +80,7 @@ export const oecdDataframeDescribe = tool('oecd_dataframe_describe', {
             name: z.string().describe('Table name — use in SQL FROM clauses.'),
             kind: z.string().describe('Object kind: "table" or "view".'),
             row_count: z.number().describe('Number of rows in the table.'),
+            query: StagedTableQuerySchema.optional(),
             columns: z
               .array(
                 z
@@ -82,24 +128,36 @@ export const oecdDataframeDescribe = tool('oecd_dataframe_describe', {
     try {
       instance = await canvas.acquire(input.canvas_id, ctx);
     } catch (err) {
+      clearCanvasProvenance(ctx.tenantId, input.canvas_id);
       throw ctx.fail(
         'canvas_not_found',
         `Canvas "${input.canvas_id}" not found or expired`,
         undefined,
-        { cause: err as Error },
+        literalOptions([input.canvas_id], err),
       );
     }
 
+    const provenanceSnapshot = snapshotCanvasProvenance(instance, ctx);
     const tableInfos = await instance.describe({ signal: ctx.signal });
+    const provenance = reconcileCanvasProvenance(
+      instance,
+      ctx,
+      provenanceSnapshot,
+      new Set(tableInfos.map((t) => t.name)),
+    );
 
     return {
       canvas_id: instance.canvasId,
-      tables: tableInfos.map((t) => ({
-        name: t.name,
-        kind: t.kind,
-        row_count: t.rowCount,
-        columns: t.columns.map((c) => ({ name: c.name, type: c.type })),
-      })),
+      tables: tableInfos.map((t) => {
+        const query = provenance.get(t.name);
+        return {
+          name: t.name,
+          kind: t.kind,
+          row_count: t.rowCount,
+          ...(query !== undefined ? { query } : {}),
+          columns: t.columns.map((c) => ({ name: c.name, type: c.type })),
+        };
+      }),
       table_count: tableInfos.length,
     };
   },
@@ -107,13 +165,14 @@ export const oecdDataframeDescribe = tool('oecd_dataframe_describe', {
   format: (result) => {
     const sections = result.tables.map((t) => {
       const colList = t.columns
-        .map((c) => `  - ${escapeMarkdownInline(c.name)}: ${escapeMarkdownInline(c.type)}`)
+        .map((c) => `  - ${codeSpan(c.name)}: ${escapeMarkdownInline(c.type)}`)
         .join('\n');
-      return `**${escapeMarkdownInline(t.name)}** (${escapeMarkdownInline(t.kind)}, ${t.row_count} rows)\n${colList}`;
+      const queryLine = t.query ? `\n  Query: ${formatStagedQuery(t.query)}` : '';
+      return `**${codeSpan(t.name)}** (${escapeMarkdownInline(t.kind)}, ${t.row_count} rows)${queryLine}\n${colList}`;
     });
 
     const lines = [
-      `**DataCanvas ${escapeMarkdownInline(result.canvas_id)}** — ${result.table_count} table(s)`,
+      `**DataCanvas ${codeSpan(result.canvas_id)}** — ${result.table_count} table(s)`,
       '',
       ...(sections.length > 0 ? sections : ['_(no tables staged)_']),
     ];
